@@ -1,0 +1,17 @@
+/daybuild/
+/LeafWin/
+/releases/
+/Windows/Dayleaf.exe
+/Windows/report.txt
+/Windows/preview.png
+/Windows/menu.png
+/Windows/settings.png
+*.jks
+*.keystore
+*.pfx
+*.idsig
+calendar.xml
+calendar.xml.*
+*.bak
+.vs/
+.idea/
