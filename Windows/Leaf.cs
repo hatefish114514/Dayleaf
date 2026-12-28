@@ -58,6 +58,7 @@ class Leaf:Form {
  [StructLayout(LayoutKind.Sequential)]struct Composition{public int attr;public IntPtr ptr;public int length;}
  [DllImport("user32.dll")]static extern int SetWindowCompositionAttribute(IntPtr h,ref Composition a);
  [DllImport("dwmapi.dll")]static extern int DwmGetWindowAttribute(IntPtr h,int attr,out int val,int len);
+ [DllImport("dwmapi.dll")]static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int val,int len);
  protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=0x08080080;return p;}}
  protected override bool ShowWithoutActivation{get{return true;}}
  protected override void WndProc(ref Message m){
@@ -139,6 +140,7 @@ class Leaf:Form {
  ink=C(dark?"EFF5F1":"213933");gray=C(dark?"B4C2BC":"647A72");pine=data.Accent==0?C(dark?"85D9B9":"236452"):Color.FromArgb(data.Accent);
  cream=C(data.Theme==3?"000000":dark?"18231F":"F8FAF6");card=C(data.Theme==3?"101010":dark?"24332D":"FFFFFF");mint=Mix(card,pine,.15);
  int ex=GetWindowLong(Handle,-20);SetWindowLong(Handle,-20,data.Locked&&data.Through?ex|32:ex&~32);
+ int pref=data.Glass?2:0;try{glassRound=DwmSetWindowAttribute(Handle,33,ref pref,4)==0&&data.Glass;}catch{glassRound=false;}
  var ptr=Marshal.AllocHGlobal(16);try{Marshal.Copy(new[]{data.Glass?3:0,0,0,0},0,ptr,4);var comp=new Composition{attr=19,ptr=ptr,length=16};SetWindowCompositionAttribute(Handle,ref comp);}catch(EntryPointNotFoundException){}finally{Marshal.FreeHGlobal(ptr);}
  Draw();Layer();
  }
@@ -148,7 +150,7 @@ class Leaf:Form {
   static GraphicsPath Round(float x,float y,float w,float h,float r){
  var p=new GraphicsPath();float d=r*2;p.AddArc(x,y,d,d,180,90);p.AddArc(x+w-d,y,d,d,270,90);p.AddArc(x+w-d,y+h-d,d,d,0,90);p.AddArc(x,y+h-d,d,d,90,90);p.CloseFigure();return p;}
  Graphics g;
- void Box(float x,float y,float w,float h,float r,Color c){using(var b=new SolidBrush(c))using(var p=Round(x,y,w,h,r))g.FillPath(b,p);}
+ void Box(float x,float y,float w,float h,float r,Color c){using(var b=new SolidBrush(c)){if(r<=0)g.FillRectangle(b,x,y,w,h);else using(var p=Round(x,y,w,h,r))g.FillPath(b,p);}}
  void T(string s,float x,float y,float size,Color color,bool center=false,float max=360){
  size*=data.Text/100f;using(var b=new SolidBrush(color))using(var fmt=(StringFormat)StringFormat.GenericTypographic.Clone()){
  var a=Cached(data.Chinese,cn,size);var n=Cached(data.Latin,en,size);
@@ -210,7 +212,7 @@ class Leaf:Form {
  }}
  contentEnd=y;H=data.FixedHeight?data.MaxH:Math.Min(data.MaxH,y+(data.Footer?24:4));viewBottom=H-(data.Footer?24:4);maxScroll=Math.Max(0,y-viewBottom);scroll=Clamp(scroll,0,maxScroll);
  }
- bool drawing;
+ bool drawing,glassRound;
  void Draw(){if(drawing)return;drawing=true;try{DrawFrame();}finally{drawing=false;}}
  void DrawFrame(){
  if(closing||IsDisposed)return;
@@ -234,7 +236,7 @@ class Leaf:Form {
  string capture;
  Color Bg(Color c){return Color.FromArgb(255*data.Alpha/100,c);}
  void PaintLeaf(){
- hits.Clear();Box(0,0,W,H,21,Bg(cream));Box(W/2-24,7,48,3,1.5f,Mix(cream,pine,.35));
+ hits.Clear();Box(0,0,W,H,data.Glass?(glassRound?8f*dpi/scale:0):21,Bg(cream));Box(W/2-24,7,48,3,1.5f,Mix(cream,pine,.35));
  if(data.Head!=2){
  using(var leaf=new GraphicsPath())using(var b=new SolidBrush(pine))using(var vein=new Pen(cream,1.4f)){
  leaf.AddBezier(18,43,13,25,29,27,40,19);leaf.AddBezier(40,19,42,39,35,46,18,43);g.FillPath(b,leaf);g.DrawLine(vein,17,44,34,28);}
