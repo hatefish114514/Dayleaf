@@ -105,7 +105,7 @@ class Leaf:Form {
  if(!test){tray.Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);tray.Text="叶历 · 单击隐藏/显示，双击找回，右键设置";tray.ContextMenuStrip=menu;tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)SetHidden(!hidden);};tray.DoubleClick+=(s,e)=>Recover();tray.Visible=true;}
  if(data.Minutes==0)Schedule();
  timer.Interval=1000;timer.Tick+=(s,e)=>Tick();
- Shown+=(s,e)=>{Apply();if(!test)timer.Start();};
+ Shown+=(s,e)=>{Apply();if(!test){timer.Start();Task.Run(()=>SystemFonts());}};
  FormClosed+=(s,e)=>{closing=true;timer.Stop();tray.Dispose();};
  }
  void SetHidden(bool hide){
@@ -1275,19 +1275,28 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  var n=Put(new NumericUpDown{Minimum=min,Maximum=max,Value=t.Value,BorderStyle=BorderStyle.None,BackColor=C("EDF4F0"),ForeColor=C("205B43"),TextAlign=HorizontalAlignment.Center,AccessibleName=s},389,80);n.Top+=6;
  t.ValueChanged+=(a,e)=>n.Value=t.Value;n.ValueChanged+=(a,e)=>{t.Value=(int)n.Value;change(t.Value);preview();};Step(50);}
  }
+ static List<string> sysFonts;
+ static List<string> SystemFonts(){
+ var list=sysFonts;if(list!=null)return list;
+ list=FontFamily.Families.Where(t=>t.IsStyleAvailable(FontStyle.Regular)).Select(t=>t.Name).Distinct().OrderBy(n=>n).ToList();
+ list.Insert(0,"内置字体");sysFonts=list;return list;
+ }
  static int PickColor(int v){using(var d=new ColorDialog{Color=Color.FromArgb(v),FullOpen=true})return d.ShowDialog()==DialogResult.OK?d.Color.ToArgb():v;}
  void Settings(int selected){
  if(dialog)return;
  if(busy){MessageBox.Show("正在同步，请稍后打开设置。");return;}
  var old=data;data=old.Copy();int oldScroll=scroll;bool accepted=false,restoring=false,start=!testing&&Auto(),auto=start;
  using(var w=new Form{Text="叶历   ·   设置",FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterScreen,MaximizeBox=false,MinimizeBox=false,ClientSize=new Size(750,640),BackColor=C("F6F8F6"),ForeColor=C("203932"),Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel),AutoScaleMode=AutoScaleMode.None,TopMost=false}){
+ w.SuspendLayout();
  var side=new Side{Left=0,Top=0,Width=194,Height=640,BackColor=C("EDF4EE")};w.Controls.Add(side);
  var title=new SmoothLabel{Left=220,Top=23,Width=310,Height=39,Font=new Font("Microsoft YaHei UI",22,FontStyle.Bold,GraphicsUnit.Pixel)};
  w.Controls.Add(title);w.Controls.Add(new SmoothLabel{Text="●  实时预览",Left=584,Top=33,Width=134,Height=25,TextAlign=ContentAlignment.MiddleRight,ForeColor=C("23765B")});
  var tabs=new Deck{Left=219,Top=82,Width=507,Height=467,title=title,BackColor=Color.White};
-  w.Controls.Add(tabs);if(!testing&&(GetWindowLong(Handle,-20)&8)!=0)SetWindowPos(Handle,(IntPtr)(-2),0,0,0,0,19);
+ tabs.SuspendLayout();
+ w.Controls.Add(tabs);if(!testing&&(GetWindowLong(Handle,-20)&8)!=0)SetWindowPos(Handle,(IntPtr)(-2),0,0,0,0,19);
  Action update=()=>{if(!restoring){scroll=0;Apply();}};
- var a=new Page(tabs,"外观",update);
+ Action redraw=()=>{if(!restoring){scroll=0;Draw();}};
+ var a=new Page(tabs,"外观",redraw);
  a.Label("主题",120);var themes=new List<Pill>();for(int k=0;k<4;k++){int ix=k;var tile=new Pill{Text=new[]{"浅色","跟随系统","深色","纯黑"}[k],BackColor=k==data.Theme?C("246F53"):C("F1F5F2"),ForeColor=k==data.Theme?Color.White:C("466254")};
  themes.Add(tile);a.Put(tile,160+ix*79,73,34);tile.Click+=(s,e)=>{data.Theme=ix;foreach(var t in themes){t.BackColor=t==tile?C("246F53"):C("F1F5F2");t.ForeColor=t==tile?Color.White:C("466254");}update();};}a.Step(52);
  a.Label("强调色",123);
@@ -1300,12 +1309,12 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  a.Num("窗口宽度",280,900,data.W,v=>data.W=v);
  var fixedToggle=new Toggle{Text="高度随内容调整",Checked=!data.FixedHeight};
  a.Num("窗口高度",220,1600,data.FixedHeight?data.MaxH:H,v=>{data.MaxH=v;data.FixedHeight=true;fixedToggle.Checked=false;});
- a.Put(fixedToggle,18,452);fixedToggle.CheckedChanged+=(s,e)=>{data.FixedHeight=!fixedToggle.Checked;update();};a.Step(46);
+ a.Put(fixedToggle,18,452);fixedToggle.CheckedChanged+=(s,e)=>{data.FixedHeight=!fixedToggle.Checked;redraw();};a.Step(46);
  a.Num("背景不透明度 (%)",10,100,data.Alpha,v=>data.Alpha=v);
- a.Check("毛玻璃背景",data.Glass,v=>data.Glass=v);
+ var glassToggle=new Toggle{Text="毛玻璃背景",Checked=data.Glass};a.Put(glassToggle,18,452);glassToggle.CheckedChanged+=(s,e)=>{data.Glass=glassToggle.Checked;update();};a.Step(41);
  a.Label("拖动日历边缘或四角也能调整大小。",465);a.Controls[a.Controls.Count-1].ForeColor=C("657C71");
- var b=new Page(tabs,"排版",update);
- var names=FontFamily.Families.Where(t=>t.IsStyleAvailable(FontStyle.Regular)).Select(t=>t.Name).Distinct().OrderBy(n=>n).ToList();names.Insert(0,"内置字体");
+ var b=new Page(tabs,"排版",redraw);
+ var names=SystemFonts();
  b.Pick("中文 · 默认小赖字体",names.ToArray(),names.IndexOf(data.Chinese),v=>data.Chinese=v==0?"":names[v]);
  b.Pick("英文和数字 · Nunito",names.ToArray(),names.IndexOf(data.Latin),v=>data.Latin=v==0?"":names[v]);
  b.Num("独立字号 (%)",75,135,data.Text,v=>data.Text=v);
@@ -1316,7 +1325,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  b.Check("高亮周末",data.Weekend,v=>data.Weekend=v);
  b.Check("显示农历和节气",data.Lunar,v=>data.Lunar=v);
  b.Check("显示中国大陆放假和调休标记（2026 年）",data.Holidays,v=>data.Holidays=v);
- var c=new Page(tabs,"日程",update);
+ var c=new Page(tabs,"日程",redraw);
  c.Num("从所选日期起显示天数",1,31,data.Days,v=>data.Days=v);
  c.Num("每日上限（0 为全部）",0,30,data.Cap,v=>{data.Cap=v;expanded=false;});
  c.Pick("日历颜色标记",new[]{"色条","圆点","彩色卡片","隐藏"},data.Mark,v=>data.Mark=v);
@@ -1338,11 +1347,11 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  d.Check("显示底部提示和同步状态",data.Footer,v=>data.Footer=v);
  d.Check("显示年份",data.ShowDate,v=>data.ShowDate=v);
  d.Button("移回主屏幕",18,192,()=>{data.X=int.MinValue;update();});
- var f=new Page(tabs,"日历源",update);
+ var f=new Page(tabs,"日历源",redraw);
  int[] periods={5,15,30,60,120,0};
  f.Pick("同步周期",periods.Select(x=>x==0?"仅手动":"每 "+x+" 分钟").ToArray(),Array.IndexOf(periods,data.Minutes),v=>data.Minutes=periods[v]);
  var list=f.Put(new ListBox{IntegralHeight=false,HorizontalScrollbar=true},17,456,184);f.Step(196);
- Action refresh=()=>{list.Items.Clear();list.Items.AddRange(data.Feeds.Cast<object>().ToArray());if(list.Items.Count>0)list.SelectedIndex=0;update();};
+ Action refresh=()=>{list.Items.Clear();list.Items.AddRange(data.Feeds.Cast<object>().ToArray());if(list.Items.Count>0)list.SelectedIndex=0;redraw();};
  list.Items.AddRange(data.Feeds.Cast<object>().ToArray());if(list.Items.Count>0)list.SelectedIndex=0;
  Action<Feed> add=x=>{if(FeedEditor(x)){if(!data.Feeds.Contains(x))data.Feeds.Add(x);refresh();}};
  f.Button("添加链接",17,141,()=>add(new Feed()));
@@ -1351,7 +1360,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  f.Button("启用或停用",17,141,()=>{var x=list.SelectedItem as Feed;if(x!=null){x.Enabled=!x.Enabled;refresh();}});
  f.Button("移除选中来源",167,151,()=>{var x=list.SelectedItem as Feed;if(x!=null){data.Feeds.Remove(x);data.Items.RemoveAll(i=>i.Source==x.Id);refresh();}});f.Step();
  f.Label("订阅只读。保存后读取新增来源，失败时保留同源缓存。",470);
- var z=new Page(tabs,"备份",update);
+ var z=new Page(tabs,"备份",redraw);
  z.Label("备份包含设置、日程与私人订阅链接，请妥善保管。",472);z.Step();
  z.Button("导出 XML 备份",17,204,()=>{using(var file=new SaveFileDialog{FileName="Dayleaf-"+DateTime.Today.ToString("yyyyMMdd"),Filter="叶历备份|*.xml"})if(file.ShowDialog(w)==DialogResult.OK)try{using(var st=File.Create(file.FileName))xml.Serialize(st,data);}catch(Exception ex){MessageBox.Show(ex.Message);}});
  z.Button("恢复备份…",236,210,()=>{using(var file=new OpenFileDialog{Filter="叶历备份|*.xml;*.bak"})if(file.ShowDialog(w)==DialogResult.OK)try{
@@ -1368,6 +1377,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  float factor=Math.Min(dpi,Math.Min((Screen.FromControl(this).WorkingArea.Height-80)/640f,(Screen.FromControl(this).WorkingArea.Width-40)/750f));
  w.Scale(new SizeF(factor,factor));w.ClientSize=new Size((int)(750*factor),(int)(640*factor));w.Font=new Font("Microsoft YaHei UI",14.5f*factor,GraphicsUnit.Pixel);
  title.Font=new Font("Microsoft YaHei UI",21*factor,FontStyle.Bold,GraphicsUnit.Pixel);
+ tabs.ResumeLayout(false);w.ResumeLayout(true);
  using(var corner=Round(0,0,tabs.Width,tabs.Height,18*factor))tabs.Region=new Region(corner);
  if(testing){w.Show();Application.DoEvents();for(int q=0;q<6;q++){tabs.Choose(q);Application.DoEvents();}tabs.Choose(0);w.Refresh();
  var tracks=a.Controls.OfType<Track>().ToList();tracks[0].Value=85;if(data.Zoom!=85)throw new Exception("preview");
