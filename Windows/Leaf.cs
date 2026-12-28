@@ -71,6 +71,7 @@ class Leaf:Form {
  DateTime day=DateTime.Today,today=DateTime.Today,next=DateTime.Now;
  string state="";
  NotifyIcon tray=new NotifyIcon(); ContextMenuStrip menu=new ContextMenuStrip();
+ Timer trayClick=new Timer{Interval=SystemInformation.DoubleClickTime};
  Timer timer=new Timer(); int scroll,maxScroll,bodyTop,contentEnd,gridTop,rows,hover=-1,frame;
  float scale,dpi; Point anchor,startPos;bool dragging;int startWidth,startHeight;
  List<Tuple<Rectangle,Entry>> hits=new List<Tuple<Rectangle,Entry>>();
@@ -102,17 +103,19 @@ class Leaf:Form {
  menu.Items.Add("退出叶历",null,(s,e)=>Close());
  menu.Opening+=(s,e)=>{if(dialog)e.Cancel=true;else hideItem.Text=hidden?"显示窗口":"隐藏窗口";};
  MenuStyle();
- if(!test){tray.Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);tray.Text="叶历 · 单击隐藏/显示，双击找回，右键设置";tray.ContextMenuStrip=menu;tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)SetHidden(!hidden);};tray.DoubleClick+=(s,e)=>Recover();tray.Visible=true;}
+ if(!test){tray.Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);tray.Text="叶历 · 单击隐藏/显示，双击找回，右键设置";tray.ContextMenuStrip=menu;trayClick.Tick+=(s,e)=>{trayClick.Stop();SetHidden(!hidden);};
+ tray.MouseClick+=(s,e)=>{trayClick.Stop();if(e.Button==MouseButtons.Left&&!dialog)trayClick.Start();};
+ tray.MouseDoubleClick+=(s,e)=>{trayClick.Stop();if(e.Button==MouseButtons.Left)Recover();};tray.Visible=true;}
  if(data.Minutes==0)Schedule();
  timer.Interval=1000;timer.Tick+=(s,e)=>Tick();
  Shown+=(s,e)=>{Apply();if(!test){timer.Start();Task.Run(()=>SystemFonts());}};
- FormClosed+=(s,e)=>{closing=true;timer.Stop();tray.Dispose();};
+ FormClosed+=(s,e)=>{closing=true;timer.Stop();trayClick.Dispose();tray.Dispose();};
  }
  void SetHidden(bool hide){
  if(dialog)return;
  hidden=hide;
  if(hidden)Hide();
- else{Show();Apply();SetWindowPos(Handle,IntPtr.Zero,0,0,0,0,83);frame=-3;}
+ else{Show();Apply();frame=0;}
  }
  void Recover(){
  if(dialog)return;hidden=false;data.Through=false;data.Locked=false;data.Layer=0;data.X=int.MinValue;data.Alpha=Math.Max(65,data.Alpha);
@@ -363,31 +366,39 @@ class Leaf:Form {
  }
  class Stepper:Control{
  int val,zone;string buf="";DateTime bufAt;
+ int ButtonWidth{get{return Math.Min(Height,Width*3/10);}}
+ public Action<int> Adjust;
+ public void MoveBy(int delta){buf="";if(Adjust!=null)Adjust(delta);else Value+=delta;}
+ protected override void OnLostFocus(EventArgs e){buf="";base.OnLostFocus(e);}
  public int Min,Max,Step=1;public bool Wrap;public Func<int,string> Fmt;
  public event EventHandler ValueChanged;
  public int Value{get{return val;}set{int n=Wrap?((value-Min)%(Max-Min+1)+(Max-Min+1))%(Max-Min+1)+Min:Clamp(value,Min,Max);if(n==val)return;val=n;Invalidate();if(ValueChanged!=null)ValueChanged(this,EventArgs.Empty);}}
  public Stepper(){DoubleBuffered=true;TabStop=true;Cursor=Cursors.Hand;SetStyle(ControlStyles.Selectable|ControlStyles.ResizeRedraw,true);}
- protected override void OnMouseMove(MouseEventArgs e){int z=!Enabled?0:e.X<Height?-1:e.X>Width-Height?1:0;if(z!=zone){zone=z;Invalidate();}}
+ protected override void OnMouseMove(MouseEventArgs e){int z=!Enabled?0:e.X<ButtonWidth?-1:e.X>=Width-ButtonWidth?1:0;if(z!=zone){zone=z;Invalidate();}}
  protected override void OnMouseLeave(EventArgs e){if(zone!=0){zone=0;Invalidate();}}
- protected override void OnMouseDown(MouseEventArgs e){if(!Enabled||e.Button!=MouseButtons.Left)return;Focus();if(e.X<Height)Value-=Step;else if(e.X>Width-Height)Value+=Step;}
- protected override void OnMouseWheel(MouseEventArgs e){if(!Enabled)return;Value+=e.Delta>0?Step:-Step;}
+ protected override void OnMouseDown(MouseEventArgs e){if(!Enabled||e.Button!=MouseButtons.Left)return;Focus();if(e.X<ButtonWidth)MoveBy(-Step);else if(e.X>=Width-ButtonWidth)MoveBy(Step);}
+ protected override void OnMouseWheel(MouseEventArgs e){if(!Enabled)return;MoveBy(e.Delta>0?Step:-Step);}
  protected override bool IsInputKey(Keys k){return k==Keys.Left||k==Keys.Right||k==Keys.Up||k==Keys.Down||base.IsInputKey(k);}
- protected override void OnKeyDown(KeyEventArgs e){if(!Enabled)return;if(e.KeyCode==Keys.Up||e.KeyCode==Keys.Right)Value+=Step;else if(e.KeyCode==Keys.Down||e.KeyCode==Keys.Left)Value-=Step;}
+ protected override void OnKeyDown(KeyEventArgs e){if(!Enabled)return;if(e.KeyCode==Keys.Up||e.KeyCode==Keys.Right)MoveBy(Step);else if(e.KeyCode==Keys.Down||e.KeyCode==Keys.Left)MoveBy(-Step);}
  protected override void OnKeyPress(KeyPressEventArgs e){if(!Enabled||!char.IsDigit(e.KeyChar))return;if((DateTime.UtcNow-bufAt).TotalMilliseconds>900)buf="";bufAt=DateTime.UtcNow;buf+=e.KeyChar;int v;if(int.TryParse(buf,out v))Value=Clamp(v,Min,Max);}
  protected override void OnEnabledChanged(EventArgs e){base.OnEnabledChanged(e);zone=0;Invalidate();}
  protected override void OnPaint(PaintEventArgs e){
  var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.Clear(Parent.BackColor);
- float h=Height,w=Width,r=h*.3f;
+ float h=Height,w=Width,r=h*.3f,bw=ButtonWidth;
  Fill(g,Enabled?C("EDF5F0"):C("F5F7F6"),0,0,w,h,r);
- if(Enabled&&zone==-1)Fill(g,C("DCECE3"),2,2,h-4,h-4,r*.8f);
- if(Enabled&&zone==1)Fill(g,C("DCECE3"),w-h+2,2,h-4,h-4,r*.8f);
+ if(Enabled&&zone==-1)Fill(g,C("DCECE3"),2,2,bw-4,h-4,r*.8f);
+ if(Enabled&&zone==1)Fill(g,C("DCECE3"),w-bw+2,2,bw-4,h-4,r*.8f);
  var ic=Enabled?C("23604C"):C("B2C0B8");float cy=h/2f,arm=h*.16f;
  using(var p=new Pen(ic,Math.Max(1.4f,h*.055f))){p.StartCap=LineCap.Round;p.EndCap=LineCap.Round;
- g.DrawLine(p,h/2f-arm,cy,h/2f+arm,cy);
- g.DrawLine(p,w-h/2f-arm,cy,w-h/2f+arm,cy);g.DrawLine(p,w-h/2f,cy-arm,w-h/2f,cy+arm);}
+ g.DrawLine(p,bw/2f-arm,cy,bw/2f+arm,cy);
+ g.DrawLine(p,w-bw/2f-arm,cy,w-bw/2f+arm,cy);g.DrawLine(p,w-bw/2f,cy-arm,w-bw/2f,cy+arm);}
  string text=Fmt==null?val.ToString():Fmt(val);
- Txt(g,text,Font,Enabled?C("1E4E3D"):C("9FB0A7"),new Rectangle((int)(h*.8f),0,(int)(w-h*1.6f),(int)h),true);
+ Txt(g,text,Font,Enabled?C("1E4E3D"):C("9FB0A7"),new Rectangle((int)bw,0,(int)(w-2*bw),(int)h),true);
  if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-2,-2));}
+ }
+ static DateTime ShiftTime(DateTime at,int minutes){
+ if(minutes>0&&at>DateTime.MaxValue.AddMinutes(-minutes)||minutes<0&&at<DateTime.MinValue.AddMinutes(-minutes))return at;
+ return at.AddMinutes(minutes);
  }
  class MiniCal:Form{
  DateTime view,sel;bool sun;float u;int hot=-1;Action<DateTime> pick;
@@ -402,7 +413,8 @@ class Leaf:Form {
  Deactivate+=(s,e)=>Close();
  KeyDown+=(s,e)=>{if(e.KeyCode==Keys.Escape)Close();};
  }
- DateTime GridFirst(){int off=((int)view.DayOfWeek-(sun?0:1)+7)%7;return view.AddDays(-off);}
+ int LeadingBlank(){return view==DateTime.MinValue&&sun?1:0;}
+ DateTime GridFirst(){int off=((int)view.DayOfWeek-(sun?0:1)+7)%7;return view==DateTime.MinValue?view:view.AddDays(-off);}
  int Hit(Point p){
  float x=p.X/u,y=p.Y/u;
  if(y>=10&&y<=42){if(x>=12&&x<=44)return -2;if(x>=214&&x<=246)return -3;return -1;}
@@ -415,10 +427,10 @@ class Leaf:Form {
  protected override void OnMouseDown(MouseEventArgs e){
  if(e.Button!=MouseButtons.Left)return;
  int h=Hit(e.Location);
- if(h==-2){view=view.AddMonths(-1);Invalidate();}
- else if(h==-3){view=view.AddMonths(1);Invalidate();}
+ if(h==-2&&view>DateTime.MinValue){view=view.AddMonths(-1);Invalidate();}
+ else if(h==-3&&view<new DateTime(9999,12,1)){view=view.AddMonths(1);Invalidate();}
  else if(h==-4){pick(DateTime.Today);Close();}
- else if(h>=0){pick(GridFirst().AddDays(h));Close();}
+ else if(h>=0){h-=LeadingBlank();if(h<0)return;var first=GridFirst();if(first<=DateTime.MaxValue.AddDays(-h)){pick(first.AddDays(h));Close();}}
  }
  protected override void OnPaint(PaintEventArgs e){
  var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
@@ -438,7 +450,8 @@ class Leaf:Form {
  var first=GridFirst();var now=DateTime.Today;
  using(var fd=new Font("Microsoft YaHei UI",12.5f,GraphicsUnit.Pixel))
  for(int i=0;i<42;i++){
- var d=first.AddDays(i);int c=i%7,r=i/7;float rx=12+c*cw,ry=74+r*29;
+ int offset=i-LeadingBlank();if(offset<0)continue;if(first>DateTime.MaxValue.AddDays(-offset))break;
+ var d=first.AddDays(offset);int c=i%7,r=i/7;float rx=12+c*cw,ry=74+r*29;
  bool isSel=d==sel,isNow=d==now,inM=d.Month==view.Month;
  if(isSel)Fill(g,C("23694F"),rx+3,ry+2,cw-6,25,9);
  else if(isNow)Fill(g,C("E0EFE6"),rx+3,ry+2,cw-6,25,9);
@@ -484,9 +497,12 @@ class Leaf:Form {
  var ok=new Pill{Text="保存日程",DialogResult=DialogResult.OK,Left=340,Top=346,Width=102,Height=38,BackColor=C("23694F"),ForeColor=Color.White};
  w.Controls.AddRange(new Control[]{headTitle,dateHint,cardBox,cancel,ok});w.CancelButton=cancel;w.AcceptButton=ok;
  float factor=Math.Min(dpi,Math.Min((Screen.FromControl(this).WorkingArea.Height-80)/400f,(Screen.FromControl(this).WorkingArea.Width-40)/460f));
+ Action<DateTime> setDate=d=>{pickedDate=d.Date;dateBtn.Text=d.ToString("yyyy-MM-dd");dateHint.Text=d.ToString("yyyy年M月d日")+" · 周"+"日一二三四五六"[(int)d.DayOfWeek];};
+ Action<int> shift=delta=>{var at=ShiftTime(pickedDate.AddHours(hourStep.Value).AddMinutes(minStep.Value),delta);setDate(at);hourStep.Value=at.Hour;minStep.Value=at.Minute;};
+ hourStep.Adjust=n=>shift(n*60);minStep.Adjust=shift;
  dateBtn.Click+=(s,e)=>{
  var pt=dateBtn.PointToScreen(new Point(0,dateBtn.Height+(int)(4*factor)));
- new MiniCal(pickedDate,data.Sunday,factor,pt,d=>{pickedDate=d;dateBtn.Text=d.ToString("yyyy-MM-dd");dateHint.Text=d.ToString("yyyy年M月d日")+" · 周"+"日一二三四五六"[(int)d.DayOfWeek];}).Show(w);};
+ new MiniCal(pickedDate,data.Sunday,factor,pt,setDate).Show(w);};
  w.Scale(new SizeF(factor,factor));w.ClientSize=new Size((int)(460*factor),(int)(400*factor));w.Font=new Font("Microsoft YaHei UI",14*factor,GraphicsUnit.Pixel);
  headTitle.Font=new Font("Microsoft YaHei UI",20*factor,FontStyle.Bold,GraphicsUnit.Pixel);
  dateHint.Font=new Font("Microsoft YaHei UI",13*factor,GraphicsUnit.Pixel);
@@ -1140,7 +1156,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  foreach(var i in entries)i.Source=f.Id;
  data.Items.RemoveAll(i=>i.Source==f.Id);data.Items.AddRange(entries);f.Status=DateTime.Now.ToString("HH:mm")+" · "+entries.Count+" 项"+(skipped==0?"":" · 跳过 "+skipped+" 项");}
  catch{errors++;f.Status="同步失败，保留缓存";}}
- busy=false;state=errors==0?"同步完成  "+DateTime.Now.ToString("HH:mm"):errors+" 个日历同步失败";Save();Draw();}
+ try{state=errors==0?"同步完成  "+DateTime.Now.ToString("HH:mm"):errors+" 个日历同步失败";Save();}finally{busy=false;}Draw();}
  void Remind(){
  if(data.Alert<=0||testing)return;
  var now=DateTime.Now;
@@ -1275,11 +1291,12 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  var n=Put(new NumericUpDown{Minimum=min,Maximum=max,Value=t.Value,BorderStyle=BorderStyle.None,BackColor=C("EDF4F0"),ForeColor=C("205B43"),TextAlign=HorizontalAlignment.Center,AccessibleName=s},389,80);n.Top+=6;
  t.ValueChanged+=(a,e)=>n.Value=t.Value;n.ValueChanged+=(a,e)=>{t.Value=(int)n.Value;change(t.Value);preview();};Step(50);}
  }
+ static readonly object fontGate=new object();
  static List<string> sysFonts;
  static List<string> SystemFonts(){
- var list=sysFonts;if(list!=null)return list;
+ lock(fontGate){var list=sysFonts;if(list!=null)return list;
  list=FontFamily.Families.Where(t=>t.IsStyleAvailable(FontStyle.Regular)).Select(t=>t.Name).Distinct().OrderBy(n=>n).ToList();
- list.Insert(0,"内置字体");sysFonts=list;return list;
+ list.Insert(0,"内置字体");sysFonts=list;return list;}
  }
  static int PickColor(int v){using(var d=new ColorDialog{Color=Color.FromArgb(v),FullOpen=true})return d.ShowDialog()==DialogResult.OK?d.Color.ToArgb():v;}
  void Settings(int selected){
@@ -1456,6 +1473,10 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  IcsTests();
  dir=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString());Directory.CreateDirectory(dir);path=Path.Combine(dir,"test.xml");
  using(var l=new Leaf(true)){
+ System.Threading.SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+ var midnight=new DateTime(2027,1,1);
+ if(ShiftTime(midnight.AddMinutes(-5),5)!=midnight||ShiftTime(midnight,-5)!=midnight.AddMinutes(-5)||ShiftTime(midnight.AddHours(10),-5).Hour!=9)throw new Exception("time carry");
+ if(ShiftTime(DateTime.MinValue,-5)!=DateTime.MinValue||ShiftTime(DateTime.MaxValue,5)!=DateTime.MaxValue)throw new Exception("time boundary");
  l.dialog=true;l.Edit(null);l.Sync();if(l.busy||l.data.Items.Count!=0)throw new Exception("dialog");l.dialog=false;
  l.data.Zoom=80;l.day=l.today=new DateTime(2026,12,16);var date=l.day;
  var f=new Feed{Name="学习",Url=Path.Combine(dir,"one.ics")};l.data.Feeds.Add(f);
