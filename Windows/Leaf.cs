@@ -43,7 +43,22 @@ class Leaf:Form {
  static string dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Dayleaf"),path=Path.Combine(dir,"calendar.xml");
  Data data=new Data();
  XmlSerializer xml=new XmlSerializer(typeof(Data));
- void Save(){if(readOnly)return;try{using(var f=File.Create(path+".tmp"))xml.Serialize(f,data);if(File.Exists(path))File.Replace(path+".tmp",path,path+".bak");else File.Move(path+".tmp",path);}catch(Exception e){if(path.EndsWith("test.xml"))throw;MessageBox.Show(e.Message,"保存失败");}}
+ Data settingsBase;
+ Data Live{get{return settingsBase??data;}}
+ bool pendingSync;
+ int generation;
+ Timer fallback=new Timer{Interval=250};
+ int fallbackTicks;
+ void WatchDesktop(){
+ if(foregroundHook!=IntPtr.Zero||closing)return;
+ foregroundHook=SetWinEventHook(3,3,IntPtr.Zero,foreground,0,0,2);
+ fallback.Enabled=foregroundHook==IntPtr.Zero;
+ }
+ void CheckDesktop(){
+ if(++fallbackTicks>=240){fallbackTicks=0;WatchDesktop();}
+ if(!hidden&&!dialog&&data.Layer==0)RestoreDesktop();
+ }
+ void Save(){if(readOnly)return;try{using(var f=File.Create(path+".tmp"))xml.Serialize(f,Live);if(File.Exists(path))File.Replace(path+".tmp",path,path+".bak");else File.Move(path+".tmp",path);}catch(Exception e){if(path.EndsWith("test.xml"))throw;MessageBox.Show(e.Message,"保存失败");}}
 
  [DllImport("user32.dll")]static extern IntPtr GetWindow(IntPtr h,int cmd);
  [DllImport("user32.dll")]static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string name,string title);
@@ -61,11 +76,39 @@ class Leaf:Form {
  [DllImport("dwmapi.dll")]static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int val,int len);
  protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=0x08080080;return p;}}
  protected override bool ShowWithoutActivation{get{return true;}}
+ delegate void ForegroundCallback(IntPtr hook,uint type,IntPtr hwnd,int obj,int child,uint thread,uint time);
+ [DllImport("user32.dll")]static extern IntPtr SetWinEventHook(uint min,uint max,IntPtr module,ForegroundCallback callback,uint process,uint thread,uint flags);
+ [DllImport("user32.dll")]static extern bool UnhookWinEvent(IntPtr hook);
+ [DllImport("user32.dll")]static extern bool ShowWindow(IntPtr hwnd,int command);
+ [DllImport("user32.dll")]static extern bool IsIconic(IntPtr hwnd);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder name,int capacity);
+ ForegroundCallback foreground;
+ IntPtr foregroundHook;
+ Timer settle=new Timer{Interval=120};
+ bool pendingRestore;
+ void OnForeground(IntPtr hook,uint type,IntPtr hwnd,int obj,int child,uint thread,uint time){
+ if(closing||hidden||!IsHandleCreated||data.Layer!=0)return;
+ var name=new System.Text.StringBuilder(80);
+ GetClassName(hwnd,name,name.Capacity);
+ string cls=name.ToString();
+ if(cls=="Progman"||cls=="WorkerW"||cls=="Shell_TrayWnd"||cls=="Shell_SecondaryTrayWnd")QueueRestore();
+ }
+ void QueueRestore(){
+ if(pendingRestore||testing||hidden||closing||!IsHandleCreated||!timer.Enabled)return;
+ pendingRestore=true;
+ BeginInvoke((Action)(()=>{pendingRestore=false;if(closing||hidden)return;RestoreDesktop();settle.Stop();settle.Start();}));
+ }
+ void RestoreDesktop(){
+ if(hidden||closing||sizing||dragging||!IsHandleCreated)return;
+ if(IsIconic(Handle)||!Visible){ShowWindow(Handle,4);Draw();}
+ Layer();
+ }
  protected override void WndProc(ref Message m){
  if(m.Msg==0x21){m.Result=(IntPtr)3;return;}
  if(m.Msg==0x7e||m.Msg==0x1a||m.Msg==0x218)dirty=true;
  if(m.Msg==0x20a){ScrollBy((short)(m.WParam.ToInt64()>>16)>0?-1:1);return;}
- base.WndProc(ref m);}
+ base.WndProc(ref m);
+ if(m.Msg==5&&m.WParam==(IntPtr)1)QueueRestore();}
  static System.Threading.EventWaitHandle signal;
  bool dirty,dialog,busy,testing,closing,sizing,readOnly,hidden;
  DateTime day=DateTime.Today,today=DateTime.Today,next=DateTime.Now;
@@ -109,8 +152,10 @@ class Leaf:Form {
  tray.MouseDoubleClick+=(s,e)=>{trayClick.Stop();if(e.Button==MouseButtons.Left)Recover();};tray.Visible=true;}
  if(data.Minutes==0)Schedule();
  timer.Interval=1000;timer.Tick+=(s,e)=>Tick();
- Shown+=(s,e)=>{Apply();if(!test){timer.Start();Task.Run(()=>SystemFonts());}};
- FormClosed+=(s,e)=>{closing=true;timer.Stop();trayClick.Dispose();tray.Dispose();};
+ Shown+=(s,e)=>{Apply();if(!test){timer.Start();settle.Tick+=(sender,args)=>{settle.Stop();RestoreDesktop();};
+ foreground=OnForeground;fallback.Tick+=(sender,args)=>CheckDesktop();WatchDesktop();Remind();
+ Task.Run(()=>SystemFonts());}};
+ FormClosed+=(s,e)=>{closing=true;fallback.Dispose();if(foregroundHook!=IntPtr.Zero)UnhookWinEvent(foregroundHook);settle.Dispose();timer.Stop();trayClick.Dispose();tray.Dispose();};
  }
  void SetHidden(bool hide){
  if(dialog)return;
@@ -123,7 +168,7 @@ class Leaf:Form {
  Show();Apply();Remember();SetWindowPos(Handle,IntPtr.Zero,0,0,0,0,83);frame=-3;
  }
  void Layer(){
- if(dialog||hidden)return;
+ if(hidden||(dialog&&data.Layer!=0))return;
  if(data.Layer==2){SetWindowPos(Handle,(IntPtr)(-1),0,0,0,0,19);return;}
  if((GetWindowLong(Handle,-20)&8)!=0)SetWindowPos(Handle,(IntPtr)(-2),0,0,0,0,19);
  if(data.Layer!=0)return;
@@ -131,11 +176,16 @@ class Leaf:Form {
  for(int j=0;j<1500;j++){desk=FindWindowEx(IntPtr.Zero,desk,null,null);if(desk==IntPtr.Zero||FindWindowEx(desk,IntPtr.Zero,"SHELLDLL_DefView",null)!=IntPtr.Zero)break;}
  if(desk!=IntPtr.Zero){
  var prev=GetWindow(desk,3);
- if(prev!=Handle&&prev!=IntPtr.Zero&&(GetWindowLong(prev,-20)&8)==0)SetWindowPos(Handle,prev,0,0,0,0,19);
+ if(prev!=Handle)SetWindowPos(Handle,prev==IntPtr.Zero||(GetWindowLong(prev,-20)&8)!=0?IntPtr.Zero:prev,0,0,0,0,19);
  }else dirty=true;
  }
  void Tick(){
- if(dialog||dragging||sizing||menu.Visible||closing)return;
+ if(closing)return;
+ var date=DateTime.Today;
+ if(today!=date){if(day==today)day=date;today=date;scroll=0;if(!hidden)Draw();}
+ Remind();
+ if(!busy&&!readOnly&&DateTime.Now>=next)Sync(true);
+ if(dialog||dragging||sizing||menu.Visible)return;
  if(signal!=null&&signal.WaitOne(0)){Recover();return;}
  if(!hidden){
  if(WindowState==FormWindowState.Minimized){WindowState=FormWindowState.Normal;dirty=true;}
@@ -144,9 +194,7 @@ class Leaf:Form {
  if(dirty||data.X==int.MinValue){dirty=false;Apply();Remember();}
  if(++frame>=0&&frame%3==0)Layer();
  }else frame++;
- if(today!=DateTime.Today){if(day==today)day=DateTime.Today;today=DateTime.Today;scroll=0;if(!hidden)Draw();}
- if(frame%15==0){if(!hidden)Draw();Remind();}
- if(!busy&&DateTime.Now>=next)Sync();
+ if(frame%15==0&&!hidden)Draw();
  }
  void Apply(){
  bool dark=data.Theme==2||data.Theme==3||(data.Theme==1&&Convert.ToInt32(Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1)??1)==0);
@@ -210,7 +258,8 @@ class Leaf:Form {
  return k<=103||k>=205&&k<=213||k>=403&&k<=405||k>=501&&k<=505||k==609||k==915||k>=1001&&k<=1007?"休":"";}
  return "";}
  DateTime First(){var d=data.View==1?day:new DateTime(day.Year,day.Month,1);return d.AddDays(-(((int)d.DayOfWeek+(data.Sunday?0:6))%7));}
- IEnumerable<Entry> Entries(){
+ IEnumerable<Entry> Entries(Data source=null){
+ var data=source??this.data;
  var ids=new HashSet<string>(data.Feeds.Where(f=>f.Enabled).Select(f=>f.Id));
  var list=data.Items.Where(i=>!i.Remote||ids.Contains(i.Source)).OrderBy(i=>i.Remote);
  return data.Merge?list.GroupBy(i=>new{i.Title,i.At,i.End}).Select(gr=>gr.First()):list;}
@@ -387,6 +436,7 @@ class Leaf:Form {
  Button Btn(Form f,string t,int x,DialogResult result){
  var b=new Button{Text=t,Left=x,Top=f.ClientSize.Height-52,Width=94,Height=35,DialogResult=result,BackColor=Color.Honeydew,FlatStyle=FlatStyle.Flat};b.FlatAppearance.BorderSize=0;f.Controls.Add(b);if(result==DialogResult.OK)f.AcceptButton=b;return b;}
  DialogResult Ask(Form f){bool prev=dialog,top=!testing&&!prev&&(GetWindowLong(Handle,-20)&8)!=0;dialog=true;if(top)SetWindowPos(Handle,(IntPtr)(-2),0,0,0,0,19);try{f.Shown+=(s,e)=>f.Activate();return f.ShowDialog();}finally{dialog=prev;if(top)Layer();}}
+ DialogResult Notice(string text,string caption="叶历",MessageBoxButtons buttons=MessageBoxButtons.OK){bool prev=dialog,top=!testing&&!prev&&(GetWindowLong(Handle,-20)&8)!=0;dialog=true;if(top)SetWindowPos(Handle,(IntPtr)(-2),0,0,0,0,19);try{return MessageBox.Show(text,caption,buttons);}finally{dialog=prev;if(top)Layer();}}
  static decimal Minutes(Entry item){
     return item==null?60:Math.Max(1m,Math.Min(10080m,(decimal)(item.End-item.At).TotalMinutes));
  }
@@ -433,7 +483,7 @@ class Leaf:Form {
  DoubleBuffered=true;FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.Manual;ShowInTaskbar=false;TopMost=true;KeyPreview=true;BackColor=Color.White;
  var sz=new Size((int)(258*u),(int)(292*u));
  var wa=Screen.FromPoint(at).WorkingArea;
- Location=new Point(Clamp(at.X,wa.Left+4,wa.Right-sz.Width-4),at.Y+sz.Height>wa.Bottom-4?at.Y-sz.Height-(int)(40*u):at.Y);
+ Location=new Point(Clamp(at.X,wa.Left+4,wa.Right-sz.Width-4),Clamp(at.Y+sz.Height>wa.Bottom-4?at.Y-sz.Height-(int)(40*u):at.Y,wa.Top+4,wa.Bottom-sz.Height-4));
  ClientSize=sz;
  using(var p=Round(0,0,Width,Height,14*u))Region=new Region(p);
  Deactivate+=(s,e)=>Close();
@@ -488,9 +538,71 @@ class Leaf:Form {
  Txt(g,"回到今天",ft,C("23604C"),new Rectangle(78,255,102,26),true);
  }
  }
+ void ShowRemote(Entry item){
+ var feed=data.Feeds.Find(v=>v.Id==item.Source);
+ var srcName=feed!=null&&!string.IsNullOrWhiteSpace(feed.Name)?feed.Name:"订阅日历";
+ var accent=Tint(item);
+ var wk="日一二三四五六";
+ DateTime a=item.At,b=item.End>item.At?item.End:item.At;
+ string timeText,durText;
+ if(item.All){
+  var last=b.Date>a.Date?b.Date.AddDays(-1):a.Date;
+  timeText=last==a.Date?a.ToString("yyyy年M月d日")+" · 周"+wk[(int)a.DayOfWeek]+"（全天）":a.ToString("yyyy年M月d日")+" — "+last.ToString(last.Year==a.Year?"M月d日":"yyyy年M月d日")+"（全天）";
+  int days=Math.Max(1,(int)Math.Round((b.Date-a.Date).TotalDays));
+  durText="全天 · 共 "+days+" 天";
+ }else{
+  timeText=a.Date==b.Date?a.ToString("yyyy年M月d日")+" · 周"+wk[(int)a.DayOfWeek]+"   "+a.ToString("HH:mm")+" – "+b.ToString("HH:mm"):a.ToString("yyyy年M月d日 HH:mm")+"  —  "+b.ToString(a.Year==b.Year?"M月d日 HH:mm":"yyyy年M月d日 HH:mm");
+  int tm=Math.Max(1,(int)Math.Round((b-a).TotalMinutes));
+  if(tm>=1440){int d=tm/1440,h=(tm%1440)/60,m=tm%60;durText="时长 "+d+" 天"+(h>0?" "+h+" 小时":"")+(m>0?" "+m+" 分":"");}
+  else if(tm>=60){int h=tm/60,m=tm%60;durText="时长 "+h+" 小时"+(m>0?" "+m+" 分钟":"");}
+  else durText="时长 "+tm+" 分钟";
+ }
+ var now=DateTime.Now;
+ string state=now<a?"未开始":now<b?"进行中":"已结束";
+ Color stateCol=now<a?C("5C7268"):now<b?C("1E6B50"):C("8A9B93");
+ using(var w=new Form{Text="叶历 · 订阅日程",StartPosition=FormStartPosition.CenterScreen,ClientSize=new Size(440,290),BackColor=C("F1F6F2"),ForeColor=C("223A32"),FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,AutoScaleMode=AutoScaleMode.None}){
+  var dot=new System.Windows.Forms.Panel{Left=22,Top=25,Width=10,Height=10,BackColor=C("F1F6F2")};
+  dot.Paint+=(s,e)=>{e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;using(var br=new SolidBrush(accent))e.Graphics.FillEllipse(br,0,0,dot.Width-1,dot.Height-1);};
+  var headTitle=new SmoothLabel{Text=srcName,Left=38,Top=16,Width=274,Height=28,ForeColor=C("1D4C3A"),TextAlign=ContentAlignment.MiddleLeft};
+  var tag=new SmoothLabel{Text="只读订阅",Left=316,Top=18,Width=106,Height=24,ForeColor=C("6A8076"),TextAlign=ContentAlignment.MiddleRight};
+  var cardBox=new System.Windows.Forms.Panel{Left=18,Top=56,Width=404,Height=166,BackColor=Color.White};
+  var titleLab=new Label{Text=item.Title??"",Left=20,Top=16,Width=364,Height=58,ForeColor=C("1D4C3A"),BackColor=Color.White,AutoEllipsis=true,UseMnemonic=false};
+  var div=new System.Windows.Forms.Panel{Left=20,Top=82,Width=364,Height=1,BackColor=C("E8EFEA")};
+  var timeLab=new SmoothLabel{Text=timeText,Left=20,Top=94,Width=364,Height=26,ForeColor=C("223A32"),TextAlign=ContentAlignment.MiddleLeft};
+  var metaLab=new SmoothLabel{Text=durText+"  ·  "+state,Left=20,Top=124,Width=364,Height=24,ForeColor=stateCol,TextAlign=ContentAlignment.MiddleLeft};
+  cardBox.Controls.AddRange(new Control[]{titleLab,div,timeLab,metaLab});
+  bool hasTitle=!string.IsNullOrEmpty(item.Title);
+  var copyBtn=new Pill{Text="复制标题",Left=18,Top=236,Width=96,Height=36,BackColor=C("E6EFE9"),ForeColor=hasTitle?C("285744"):C("9FB0A7"),Enabled=hasTitle};
+  copyBtn.Click+=(s,e)=>{if(!hasTitle)return;try{Clipboard.SetText(item.Title);copyBtn.Text="已复制";copyBtn.Invalidate();}catch{copyBtn.Text="复制失败";copyBtn.Invalidate();}};
+  var ok=new Pill{Text="知道了",DialogResult=DialogResult.OK,Left=324,Top=236,Width=98,Height=36,BackColor=C("23694F"),ForeColor=Color.White};
+  w.Controls.AddRange(new Control[]{dot,headTitle,tag,cardBox,copyBtn,ok});
+  w.AcceptButton=ok;w.CancelButton=ok;
+  float factor=Math.Min(dpi,Math.Min((Screen.FromControl(this).WorkingArea.Height-80)/290f,(Screen.FromControl(this).WorkingArea.Width-40)/440f));
+  w.Scale(new SizeF(factor,factor));w.ClientSize=new Size((int)(440*factor),(int)(290*factor));
+  using(var fBase=new Font("Microsoft YaHei UI",14*factor,GraphicsUnit.Pixel))
+  using(var fHead=new Font("Microsoft YaHei UI",16*factor,FontStyle.Bold,GraphicsUnit.Pixel))
+  using(var fTag=new Font("Microsoft YaHei UI",12.5f*factor,GraphicsUnit.Pixel))
+  using(var fTitle=new Font("Microsoft YaHei UI",18*factor,FontStyle.Bold,GraphicsUnit.Pixel))
+  using(var fMeta=new Font("Microsoft YaHei UI",13*factor,GraphicsUnit.Pixel)){
+   w.Font=fBase;headTitle.Font=fHead;tag.Font=fTag;titleLab.Font=fTitle;timeLab.Font=fBase;metaLab.Font=fMeta;
+   using(var rc=Round(0,0,cardBox.Width,cardBox.Height,16*factor))cardBox.Region=new Region(rc);
+   using(var statusTimer=new Timer{Interval=1000}){
+    statusTimer.Tick+=(s,e)=>{
+     var stamp=DateTime.Now;
+     var current=stamp<a?"未开始":stamp<b?"进行中":"已结束";
+     if(state==current)return;
+     state=current;metaLab.Text=durText+"  ·  "+state;
+     metaLab.ForeColor=stamp<a?C("5C7268"):stamp<b?C("1E6B50"):C("8A9B93");
+     metaLab.Invalidate();
+    };
+    statusTimer.Start();Ask(w);
+   }
+  }
+ }
+ }
  void Edit(Entry item){
  if(dialog||readOnly)return;
- if(data.Privacy&&item!=null){MessageBox.Show("请先在设置中关闭隐私模式。");return;}if(item!=null&&item.Remote){MessageBox.Show(item.Title+"\n"+item.At+" — "+item.End,"订阅日程 · 只读");return;}
+ if(data.Privacy&&item!=null){Notice("请先在设置中关闭隐私模式。");return;}if(item!=null&&item.Remote){ShowRemote(item);return;}
  using(var w=new Form{Text=item==null?"叶历 · 新建日程":"叶历 · 编辑日程",StartPosition=FormStartPosition.CenterScreen,ClientSize=new Size(460,400),BackColor=C("F1F6F2"),ForeColor=C("223A32"),FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,AutoScaleMode=AutoScaleMode.None}){
  var headTitle=new SmoothLabel{Text=item==null?"新建日程":"编辑日程",Left=22,Top=16,Width=200,Height=32,ForeColor=C("1D4C3A"),TextAlign=ContentAlignment.MiddleLeft};
  var initAt=item==null?day.AddHours(9):item.At;
@@ -530,19 +642,22 @@ class Leaf:Form {
  dateBtn.Click+=(s,e)=>{
  var pt=dateBtn.PointToScreen(new Point(0,dateBtn.Height+(int)(4*factor)));
  new MiniCal(pickedDate,data.Sunday,factor,pt,setDate).Show(w);};
- w.Scale(new SizeF(factor,factor));w.ClientSize=new Size((int)(460*factor),(int)(400*factor));w.Font=new Font("Microsoft YaHei UI",14*factor,GraphicsUnit.Pixel);
- headTitle.Font=new Font("Microsoft YaHei UI",20*factor,FontStyle.Bold,GraphicsUnit.Pixel);
- dateHint.Font=new Font("Microsoft YaHei UI",13*factor,GraphicsUnit.Pixel);
+ w.Scale(new SizeF(factor,factor));w.ClientSize=new Size((int)(460*factor),(int)(400*factor));
+ DialogResult r;
+ using(var fBase=new Font("Microsoft YaHei UI",14*factor,GraphicsUnit.Pixel))
+ using(var fHead=new Font("Microsoft YaHei UI",20*factor,FontStyle.Bold,GraphicsUnit.Pixel))
+ using(var fHint=new Font("Microsoft YaHei UI",13*factor,GraphicsUnit.Pixel)){
+ w.Font=fBase;headTitle.Font=fHead;dateHint.Font=fHint;
  using(var rc=Round(0,0,cardBox.Width,cardBox.Height,16*factor))cardBox.Region=new Region(rc);
  using(var rt=Round(0,0,titleWrap.Width,titleWrap.Height,10*factor))titleWrap.Region=new Region(rt);
  w.Shown+=(s,e)=>title.Focus();
- var r=Ask(w);
- if(r==DialogResult.No){if(MessageBox.Show("删除这条日程？","叶历",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;data.Items.Remove(item);}
+ r=Ask(w);}
+ if(r==DialogResult.No){if(Notice("删除这条日程？","叶历",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;data.Items.Remove(item);}
  else if(r==DialogResult.OK&&title.Text.Trim()!=""){
  var at=all.Checked?pickedDate:pickedDate.AddHours(hourStep.Value).AddMinutes(minStep.Value);
  var span=all.Checked?TimeSpan.FromDays(1):TimeSpan.FromMinutes(durStep.Value);
  if(item!=null&&item.All==all.Checked&&durStep.Value==initMin&&item.End>item.At)span=item.End-item.At;
- if(at>DateTime.MaxValue-span){MessageBox.Show("结束时间超出日期范围");return;}
+ if(at>DateTime.MaxValue-span){Notice("结束时间超出日期范围");return;}
  if(item==null){item=new Entry();data.Items.Add(item);}
  item.Title=title.Text.Trim();item.At=at;item.All=all.Checked;item.End=at+span;SelectDay(at);}
  else return;Save();Draw();}
@@ -1161,7 +1276,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
     if(total>0&&valid==0)throw new FormatException("日历内容不完整");
     return pending.Where(p=>p.Item1==""||!overrides.Contains(Tuple.Create(p.Item1,p.Item2.At))).Select(p=>p.Item2).ToList();
  }
- void Schedule(){next=data.Minutes==0?DateTime.MaxValue:DateTime.Now.AddMinutes(data.Minutes);}
+ void Schedule(){next=Live.Minutes==0?DateTime.MaxValue:DateTime.Now.AddMinutes(Live.Minutes);}
  static List<Entry> LoadFeed(string url,out int skipped){
  if(Path.IsPathRooted(url)){
  if(!Local(url)||new FileInfo(url).Length>8000000)throw new FormatException();
@@ -1174,21 +1289,39 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  
  return Parse(text.ToString(),out skipped);}}
  static bool Local(string url){return Regex.IsMatch(url,@"^[a-zA-Z]:[\\/]")&&url.EndsWith(".ics",StringComparison.OrdinalIgnoreCase);}
- async void Sync(){
- if(dialog||busy||readOnly)return;Schedule();
- var feeds=data.Feeds.Where(f=>f.Enabled).ToList();if(feeds.Count==0){state="";Draw();return;}
+ void StoreFeed(Data target,Feed source,List<Entry> entries,string status){
+ var f=target.Feeds.Find(x=>x.Id==source.Id&&x.Url==source.Url);
+ if(f==null)return;
+ f.Status=status;
+ if(entries==null)return;
+ target.Items.RemoveAll(i=>i.Source==f.Id);target.Items.AddRange(entries);
+ }
+ async void Sync(bool automatic=false){
+ if((dialog&&!automatic)||busy||readOnly)return;Schedule();
+ int revision=generation;
+ var feeds=Live.Feeds.Where(f=>f.Enabled).ToList();if(feeds.Count==0){state="";Draw();return;}
  busy=true;state="正在同步…";Draw();int errors=0;
  foreach(var f in feeds){
- try{int skipped=0;var entries=await Task.Run(()=>LoadFeed(f.Url,out skipped));if(closing)return;
+ List<Entry> entries=null;string status;
+ try{int skipped=0;entries=await Task.Run(()=>LoadFeed(f.Url,out skipped));
  foreach(var i in entries)i.Source=f.Id;
- data.Items.RemoveAll(i=>i.Source==f.Id);data.Items.AddRange(entries);f.Status=DateTime.Now.ToString("HH:mm")+" · "+entries.Count+" 项"+(skipped==0?"":" · 跳过 "+skipped+" 项");}
- catch{errors++;f.Status="同步失败，保留缓存";}}
- try{state=errors==0?"同步完成  "+DateTime.Now.ToString("HH:mm"):errors+" 个日历同步失败";Save();}finally{busy=false;}Draw();}
+ status=DateTime.Now.ToString("HH:mm")+" · "+entries.Count+" 项"+(skipped==0?"":" · 跳过 "+skipped+" 项");}
+ catch{errors++;entries=null;status="同步失败，保留缓存";}
+ if(closing||revision!=generation)break;
+ StoreFeed(Live,f,entries,status);
+ if(settingsBase!=null)StoreFeed(data,f,entries,status);
+ }
+ if(closing||revision!=generation){busy=false;pendingSync=false;if(!closing)next=DateTime.Now;return;}
+ try{state=errors==0?"同步完成  "+DateTime.Now.ToString("HH:mm"):errors+" 个日历同步失败";Save();}finally{busy=false;}Remind();Draw();if(pendingSync){pendingSync=false;next=DateTime.Now;}}
  void Remind(){
+ var data=Live;
  if(data.Alert<=0||testing)return;
  var now=DateTime.Now;
+ var cutoff=now.AddMinutes(data.Alert);
  reminded.RemoveWhere(key=>key.Item3<=now);
- foreach(var i in Entries().Where(x=>!x.All&&x.At>now&&x.At<=now.AddMinutes(data.Alert))){
+ var due=data.Items.Where(x=>!x.All&&x.At>now&&x.At<=cutoff&&(!x.Remote||data.Feeds.Exists(f=>f.Enabled&&f.Id==x.Source)));
+ if(data.Merge)due=due.OrderBy(x=>x.Remote).GroupBy(x=>new{x.Title,x.At,x.End}).Select(g=>g.First());
+ foreach(var i in due){
  if(MarkReminder(i))tray.ShowBalloonTip(5000,"叶历 · "+i.At.ToString("HH:mm"),data.Privacy?"即将有日程开始":i.Title,ToolTipIcon.Info);}
  }
 
@@ -1198,7 +1331,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  static void Fill(Graphics g,Color c,float x,float y,float w,float h,float r){
  if(w<=0||h<=0)return;
  using(var b=new SolidBrush(c))using(var p=Round(x,y,w,h,Math.Min(r,Math.Min(w,h)/2)))g.FillPath(b,p);}
- static void Txt(Graphics g,string text,Font font,Color c,Rectangle rect,bool center=false){
+ static void Txt(Graphics g,string text,Font font,Color c,Rectangle rect,bool center=false,bool right=false){
  if(String.IsNullOrEmpty(text)||rect.Width<=0)return;
  var saved=g.Save();try{
  g.SetClip(rect,CombineMode.Intersect);g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
@@ -1210,8 +1343,9 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  var box=p.GetBounds();
  if(box.Width>rect.Width-3){
  fmt.Trimming=StringTrimming.EllipsisCharacter;fmt.LineAlignment=StringAlignment.Center;
+ if(right)fmt.Alignment=StringAlignment.Far;else if(center)fmt.Alignment=StringAlignment.Center;
  g.DrawString(text,font,b,rect,fmt);return;}
- float x=rect.X+(center?(rect.Width-box.Width)*.5f:2)-box.X;
+ float x=rect.X+(right?rect.Width-box.Width-2:center?(rect.Width-box.Width)*.5f:2)-box.X;
  float y=rect.Y+(rect.Height-box.Height)*.5f-box.Y;
  g.TranslateTransform((float)Math.Round(x),(float)Math.Round(y));
  g.FillPath(b,p);
@@ -1219,7 +1353,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  class SmoothLabel:Label{
  public SmoothLabel(){DoubleBuffered=true;}
  protected override void OnPaint(PaintEventArgs e){
- Txt(e.Graphics,Text,Font,ForeColor,ClientRectangle,TextAlign==ContentAlignment.MiddleRight||TextAlign==ContentAlignment.MiddleCenter);}}
+ Txt(e.Graphics,Text,Font,ForeColor,ClientRectangle,TextAlign==ContentAlignment.MiddleCenter,TextAlign==ContentAlignment.MiddleRight);}}
  class LeafRenderer:ToolStripRenderer{
  readonly float unit;
  public LeafRenderer(float scale){unit=scale;}
@@ -1329,8 +1463,8 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  static int PickColor(int v){using(var d=new ColorDialog{Color=Color.FromArgb(v),FullOpen=true})return d.ShowDialog()==DialogResult.OK?d.Color.ToArgb():v;}
  void Settings(int selected){
  if(dialog)return;
- if(busy){MessageBox.Show("正在同步，请稍后打开设置。");return;}
- var old=data;data=old.Copy();int oldScroll=scroll;bool accepted=false,restoring=false,start=!testing&&Auto(),auto=start;
+ if(busy){Notice("正在同步，请稍后打开设置。");return;}
+ var old=data;settingsBase=old;data=old.Copy();int oldScroll=scroll;bool accepted=false,restoring=false,start=!testing&&Auto(),auto=start;
  using(var w=new Form{Text="叶历   ·   设置",FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterScreen,MaximizeBox=false,MinimizeBox=false,ClientSize=new Size(750,640),BackColor=C("F6F8F6"),ForeColor=C("203932"),Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel),AutoScaleMode=AutoScaleMode.None,TopMost=false}){
  w.SuspendLayout();
  var side=new Side{Left=0,Top=0,Width=194,Height=640,BackColor=C("EDF4EE")};w.Controls.Add(side);
@@ -1412,7 +1546,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  z.Button("恢复备份…",236,210,()=>{using(var file=new OpenFileDialog{Filter="叶历备份|*.xml;*.bak"})if(file.ShowDialog(w)==DialogResult.OK)try{
  var imported=Read(file.FileName);
  if(MessageBox.Show("将替换当前设置和日程。请仅使用可信备份，恢复后会按设置访问订阅来源。","恢复备份",MessageBoxButtons.OKCancel)!=DialogResult.OK)return;
- data=imported;restoring=true;readOnly=false;w.DialogResult=DialogResult.OK;}catch{MessageBox.Show("不是有效的叶历备份。");}});z.Step(70);
+ generation++;data=imported;restoring=true;readOnly=false;w.DialogResult=DialogResult.OK;}catch{MessageBox.Show("不是有效的叶历备份。");}});z.Step(70);
  z.Button("恢复默认设置",17,205,()=>{if(MessageBox.Show("保留日程和日历源，重置窗口与提醒设置？","叶历",MessageBoxButtons.OKCancel)==DialogResult.OK){data=new Data{Items=old.Items,Feeds=old.Feeds};w.DialogResult=DialogResult.OK;}});
  string[] captions={"外观与尺寸","日历排版","日程显示","窗口与交互","日历源","备份与恢复"};
  for(int j=0;j<6;j++){int ix=j;var button=new Pill{nav=true,glyph=new[]{"\uE790","\uE787","\uE8FD","\uE7F4","\uE753","\uE896"}[j],Left=13,Width=168,Height=44,Top=105+52*j,Text=captions[j]};
@@ -1432,12 +1566,13 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  using(var bmp=new Bitmap(w.Width,w.Height)){w.DrawToBitmap(bmp,new Rectangle(Point.Empty,w.Size));bmp.Save("settings.png",System.Drawing.Imaging.ImageFormat.Png);}w.Hide();}
  else accepted=Ask(w)==DialogResult.OK;
  }
+ settingsBase=null;
  if(!accepted){data=old;scroll=oldScroll;}
  else{
- if(start!=auto)try{Auto(auto);}catch{MessageBox.Show("无法修改开机启动。");}
+ if(start!=auto)try{Auto(auto);}catch{Notice("无法修改开机启动。");}
  Save();Schedule();
  }
- Apply();if(accepted&&data.Feeds.Any(x=>x.Enabled&&!old.Feeds.Any(y=>y.Enabled&&x.Url==y.Url&&x.Id==y.Id)))Sync();
+ Apply();if(accepted&&data.Feeds.Any(x=>x.Enabled&&!old.Feeds.Any(y=>y.Enabled&&x.Url==y.Url&&x.Id==y.Id))){if(busy)pendingSync=true;else Sync();}
  }
  bool FeedEditor(Feed x){
  using(var w=Panel("订阅 · 名称和链接或 ICS 路径",214)){
@@ -1510,7 +1645,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  if(l.TopBtn(l.W-154,33)!=0||l.TopBtn(l.W-130,33)!=-1)throw new Exception("button bounds");
  if(ShiftTime(midnight.AddMinutes(-5),5)!=midnight||ShiftTime(midnight,-5)!=midnight.AddMinutes(-5)||ShiftTime(midnight.AddHours(10),-5).Hour!=9)throw new Exception("time carry");
  if(ShiftTime(DateTime.MinValue,-5)!=DateTime.MinValue||ShiftTime(DateTime.MaxValue,5)!=DateTime.MaxValue)throw new Exception("time boundary");
- l.dialog=true;l.Edit(null);l.Sync();if(l.busy||l.data.Items.Count!=0)throw new Exception("dialog");l.dialog=false;
+ l.dialog=true;l.day=l.today=DateTime.Today.AddDays(-1);l.next=DateTime.MaxValue;l.Tick();if(l.day!=DateTime.Today||l.today!=l.day)throw new Exception("modal midnight");l.Edit(null);l.Sync();if(l.busy||l.data.Items.Count!=0)throw new Exception("dialog");l.dialog=false;
  l.data.Zoom=80;l.day=l.today=new DateTime(2026,12,16);var date=l.day;
  var f=new Feed{Name="学习",Url=Path.Combine(dir,"one.ics")};l.data.Feeds.Add(f);
  File.WriteAllText(f.Url,"BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:项目讨论 · Design Review\nDTSTART:20261216T090000\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\nEND:VCALENDAR");
@@ -1520,11 +1655,13 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  if(l.Entries().Count()!=4||Off(new DateTime(2026,2,14))!="班"||Off(new DateTime(2027,2,5))!="休"||Off(new DateTime(2027,1,31))!="班"||Lunar(new DateTime(2026,2,17))!="正月")throw new Exception("dates");
  l.Show();Application.DoEvents();
  File.WriteAllText(f.Url,File.ReadAllText(f.Url).Replace("Design Review","Updated"));
- l.Sync();l.dialog=true;
+ l.dialog=true;l.settingsBase=l.data;l.data=l.data.Copy();l.data.Zoom=125;l.Sync(true);
  var deadline=DateTime.UtcNow.AddSeconds(8);
  while(l.busy&&DateTime.UtcNow<deadline){Application.DoEvents();System.Threading.Thread.Sleep(5);}
  l.dialog=false;
- if(l.busy||!File.Exists(path)||Read(path).Items.Count(x=>x.Title.Contains("Updated"))!=3)
+ if(l.data.Items.Count(x=>x.Title.Contains("Updated"))!=3)throw new Exception("preview sync");
+ l.data=l.settingsBase;l.settingsBase=null;
+ if(l.busy||!File.Exists(path)||Read(path).Zoom!=80||Read(path).Items.Count(x=>x.Title.Contains("Updated"))!=3)
     throw new Exception("sync during editor");
  l.capture="preview.png";l.Apply();
  if(l.dirty||l.Width<200)throw new Exception("drawing "+l.Width);
@@ -1554,7 +1691,11 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  l.data.Locked=true;if(l.Edge(1,1)!=0)throw new Exception("lock");l.data.Locked=false;
  l.data.View=1;l.data.Theme=2;l.data.Privacy=true;l.data.Layer=2;l.data.Through=l.data.Locked=true;l.Apply();
  if((GetWindowLong(l.Handle,-20)&32)==0)throw new Exception("pass");
- l.SetHidden(true);l.Tick();if(l.Visible)throw new Exception("hide");l.SetHidden(false);if(!l.Visible)throw new Exception("show");
+ ShowWindow(l.Handle,6);Application.DoEvents();
+ if(!IsIconic(l.Handle))throw new Exception("minimize");
+ l.RestoreDesktop();Application.DoEvents();
+ if(IsIconic(l.Handle)||!l.Visible)throw new Exception("desktop restore");
+ l.SetHidden(true);l.RestoreDesktop();l.Tick();if(l.Visible)throw new Exception("hide");l.SetHidden(false);if(!l.Visible)throw new Exception("show");
  l.Hide();l.Recover();l.Tick();if(!l.Visible||l.data.Locked)throw new Exception("restore");
  l.data.X=50000;l.data.Y=50000;l.Draw();if(!Screen.PrimaryScreen.WorkingArea.IntersectsWith(l.Bounds))throw new Exception("screen");
  l.data.Layer=0;l.Layer();

@@ -15,6 +15,8 @@ fun Event.expiry(zone:ZoneId=ZoneId.systemDefault()) =
 
 fun Event.mergeKey()=copy(source="",id=0)
 
+fun syncDue(now:Long,last:Long,failed:Boolean)=last<=0L || now<last || now-last>=(if(failed)300000L else 3600000L)
+
 fun validEnd(start:Long,end:Long)=if(end>start)end else Math.addExact(start,1L)
 
 fun LocalDate.midnight() = atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()

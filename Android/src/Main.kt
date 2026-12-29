@@ -1,6 +1,7 @@
 package app.dayleaf.calendar
 
 import android.app.*
+import android.app.job.*
 import android.content.*
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
@@ -179,6 +180,7 @@ class Main:Activity() {
         private val visible=java.util.Collections.newSetFromMap(java.util.WeakHashMap<Main,Boolean>())
         private val worker=Executors.newSingleThreadExecutor()
         private val network=Executors.newFixedThreadPool(3)
+        private val parserLock=Any()
         private val calendarWorker=Executors.newSingleThreadExecutor()
         private val syncing=ConcurrentHashMap.newKeySet<String>()
     }
@@ -353,6 +355,7 @@ class Main:Activity() {
     private fun toast(s:String)=Toast.makeText(this,s,Toast.LENGTH_LONG).show()
     override fun onCreate(state:Bundle?) {
         super.onCreate(state)
+        lastDay=state?.getString("lastDay")?.let{LocalDate.parse(it)}?:LocalDate.now()
         applyAccent();weekMode=state?.getBoolean("weekMode")?:prefs.getBoolean("weekMode",false)
         state?.getString("day")?.let { day=LocalDate.parse(it) }
         val data=JSONArray(prefs.getString("local","[]")!!)
@@ -386,9 +389,11 @@ class Main:Activity() {
             if(id==0L||original!=null)edit(original,draft)
         }
         val list=sources
+        FeedJob.schedule(this,list.length()>0)
         for(id in list.keys()) {
+            if(id in feeds)continue
             worker.execute {
-                val cached=runCatching {Ical.parse(getFileStreamPath(id).readText(),id).first}.getOrNull()
+                val cached=runCatching { synchronized(parserLock){Ical.parse(getFileStreamPath(id).readText(),id).first} }.getOrNull()
                 runOnUiThread {
                     if(!sources.has(id))return@runOnUiThread
                     if(cached!=null && id !in feeds){feeds[id]=cached;visible.toList().forEach { it.render() }}
@@ -399,9 +404,15 @@ class Main:Activity() {
     }
     private var draftState:(()->Bundle)?=null
     private var lastDay=LocalDate.now()
-    private val lastAttempt=mutableMapOf<String,Long>()
+
     private var nextExpiry=Long.MAX_VALUE
     private val clock=Runnable{refreshTime(false)}
+    private fun scheduleClock(){
+        root.removeCallbacks(clock)
+        if(this !in visible)return
+        val now=System.currentTimeMillis()
+        root.postDelayed(clock,minOf(60000-now%60000,(nextExpiry-now).coerceAtLeast(1)))
+    }
     private fun refreshTime(resume:Boolean){
         root.removeCallbacks(clock)
         val today=LocalDate.now()
@@ -411,14 +422,15 @@ class Main:Activity() {
         val now=System.currentTimeMillis()
         val list=sources
         for(id in list.keys()){
-            val last=maxOf(prefs.getLong("ok$id",0),lastAttempt[id]?:0L)
-            if(now-last>=3600000 || now<last)sync(id,list.getString(id))
+            val failed=prefs.getBoolean("err$id",false)
+            val last=prefs.getLong(if(failed)"retry$id" else "ok$id",0)
+            if(syncDue(now,last,failed))sync(id,list.getString(id))
         }
         if(resume||changed)loadSystem()
         if(resume||changed||now>=nextExpiry)render()
-        root.postDelayed(clock,60000-now%60000)
+        scheduleClock()
     }
-    override fun onSaveInstanceState(out:Bundle){draftState?.let{out.putBundle("draft",it())};out.putBoolean("weekMode",weekMode);out.putBoolean("agendaMode",agendaMode);out.putString("day",day.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){out.putString("lastDay",lastDay.toString());draftState?.let{out.putBundle("draft",it())};out.putBoolean("weekMode",weekMode);out.putBoolean("agendaMode",agendaMode);out.putString("day",day.toString());super.onSaveInstanceState(out)}
     override fun onResume(){super.onResume();visible.add(this);refreshTime(true)}
     override fun onPause(){visible.remove(this);root.removeCallbacks(clock);queryVersion++;super.onPause()}
     private fun save(){
@@ -459,6 +471,7 @@ class Main:Activity() {
             val b=(e.date(e.end-1).toEpochDay()-start.toEpochDay()).coerceAtMost(41)
             for(k in a..b)agenda[k.toInt()].add(e)
         }
+        scheduleClock()
         navigation.removeAllViews()
         val modes=box(true)
         modes.background=shape(0xffe8eee6.toInt(),24)
@@ -685,12 +698,13 @@ class Main:Activity() {
             val result=runCatching {
                 CalendarContract.Instances.query(contentResolver,arrayOf("title","begin","end","allDay","eventLocation","event_id"),from,from+50*86400000L)?.use{
                     while(it.moveToNext())list.add(Event(it.getString(0)?:"未命名日程",it.getLong(1),validEnd(it.getLong(1),it.getLong(2)),it.getInt(3)==1,it.getString(4).orEmpty(),"system",it.getLong(5)))
-                }
+                } ?: error("Calendar unavailable")
                 list
             }
             runOnUiThread{
                 if(version!=queryVersion||isDestroyed||isFinishing||!connected)return@runOnUiThread
-                result.onSuccess{system=it;render()}.onFailure{toast("系统日历暂时不可用")}
+                system=result.getOrElse{toast("系统日历暂时不可用");emptyList()}
+                render()
             }
         }
     }
@@ -722,7 +736,8 @@ class Main:Activity() {
             row.put(action("移除",0,orange){
                 val current=sources
                 current.remove(id)
-                prefs.edit().putString("feeds",current.toString()).remove("name$id").remove("ok$id").remove("skip$id").remove("err$id").apply()
+                prefs.edit().putString("feeds",current.toString()).remove("name$id").remove("ok$id").remove("skip$id").remove("err$id").remove("retry$id").apply()
+                FeedJob.schedule(this,current.length()>0)
                 feeds.remove(id);deleteFile(id);dialog.dismiss();render()
             },54,50)
             panel.put(row,gap=12)
@@ -740,53 +755,100 @@ class Main:Activity() {
             val id=java.util.UUID.randomUUID().toString()
             list.put(id,address)
             prefs.edit().putString("feeds",list.toString()).putString("name$id",name.text.toString().trim().ifEmpty{url.host}).apply()
+            FeedJob.schedule(this,true)
             dialog.dismiss();sync(id,address)
         },h=46,gap=12)
         dialog=sheet("日历源",panel).setNegativeButton("完成",null).show()
     }
-    private fun sync(id:String,url:String){
-        if(!syncing.add(id))return
-        lastAttempt[id]=System.currentTimeMillis()
-        network.execute {
-            val result=runCatching{
-                val connection=URL(url).openConnection() as HttpsURLConnection
-                val text=try{
-                    connection.connectTimeout=12000;connection.readTimeout=15000
-                    require(connection.responseCode in 200..299)
-                    connection.inputStream.bufferedReader().use { reader ->
-                        val buff=CharArray(8192)
-                        val output=StringBuilder()
-                        while(true){
-                            val n=reader.read(buff)
-                            if(n<0)break
-                            require(output.length+n<=5_000_000)
-                            output.append(buff,0,n)
-                        };output.toString()
-                    }
-                }finally{connection.disconnect()}
-                val parsed=Ical.parse(text,id)
-                if(sources.has(id)){
-                    val temp=getFileStreamPath("$id.part")
+    private fun sync(id:String,url:String)=Transfers.start(applicationContext,id,url){}
+    object Transfers {
+        private val callbacks=mutableMapOf<String,MutableList<()->Unit>>()
+        fun start(context:Context,id:String,url:String,done:()->Unit){
+            callbacks.getOrPut(id){mutableListOf()}.add(done)
+            if(!syncing.add(id))return
+            val prefs=context.getSharedPreferences("leaf",Context.MODE_PRIVATE)
+            fun exists()=JSONObject(prefs.getString("feeds","{}")!!).optString(id)==url
+            network.execute {
+                val result=runCatching{
+                    val connection=URL(url).openConnection() as HttpsURLConnection
                     try{
-                        temp.writeText(text)
-                        check(temp.renameTo(getFileStreamPath(id)))
-                    }finally{temp.delete()}
+                        connection.connectTimeout=12000;connection.readTimeout=15000
+                        require(connection.responseCode in 200..299)
+                        val temp=context.getFileStreamPath("$id.part")
+                        try{
+                            connection.inputStream.bufferedReader().use { reader ->
+                                temp.bufferedWriter().use { output ->
+                                    val buff=CharArray(8192)
+                                    var size=0
+                                    while(true){
+                                        val n=reader.read(buff)
+                                        if(n<0)break
+                                        size+=n
+                                        require(size<=5_000_000)
+                                        output.write(buff,0,n)
+                                    }
+                                }
+                            }
+                            synchronized(parserLock){
+                                val parsed=Ical.parse(temp.readText(),id)
+                                if(exists())check(temp.renameTo(context.getFileStreamPath(id)))
+                                parsed
+                            }
+                        }finally{temp.delete()}
+                    }finally{connection.disconnect()}
                 }
-                parsed
-            }
-            runOnUiThread{
-                syncing.remove(id)
-                if(!sources.has(id)){deleteFile(id);return@runOnUiThread}
-                val editor=prefs.edit().putBoolean("err$id",result.isFailure)
-                result.onSuccess { (events,skipped) ->
-                    editor.putLong("ok$id",System.currentTimeMillis()).putInt("skip$id",skipped)
-                    feeds[id]=events
-                    visible.firstOrNull()?.toast(if(skipped>0)"同步完成，跳过 $skipped 条不支持的日程" else "日历已同步")
-                }.onFailure {visible.firstOrNull()?.toast("同步失败，请检查链接、网络或日历格式")}
-                editor.apply()
-                visible.toList().forEach { it.render() }
+                android.os.Handler(context.mainLooper).post{
+                    syncing.remove(id)
+                    val finished=callbacks.remove(id).orEmpty()
+                    try{
+                        if(!exists()){context.deleteFile(id);return@post}
+                        val editor=prefs.edit().putBoolean("err$id",result.isFailure).putLong("retry$id",System.currentTimeMillis())
+                        result.onSuccess { (events,skipped) ->
+                            editor.putLong("ok$id",System.currentTimeMillis()).putInt("skip$id",skipped)
+                            feeds[id]=events
+                            visible.firstOrNull()?.toast(if(skipped>0)"同步完成，跳过 $skipped 条不支持的日程" else "日历已同步")
+                        }.onFailure {visible.firstOrNull()?.toast("同步失败，请检查链接、网络或日历格式")}
+                        editor.apply()
+                        visible.toList().forEach { it.render() }
+                    }finally{finished.forEach{it()}}
+                }
             }
         }
+    }
+}
+
+class FeedJob:JobService(){
+    companion object {
+        private const val ID=1701
+        fun schedule(context:Context,enabled:Boolean){
+            val jobs=context.getSystemService(JobScheduler::class.java)?:return
+            if(!enabled){jobs.cancel(ID);return}
+            if(jobs.getPendingJob(ID)!=null)return
+            jobs.schedule(JobInfo.Builder(ID,ComponentName(context,FeedJob::class.java))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true).setPeriodic(900000L).build())
+        }
+    }
+    private var active:JobParameters?=null
+    override fun onStartJob(params:JobParameters):Boolean{
+        val prefs=getSharedPreferences("leaf",MODE_PRIVATE)
+        val list=JSONObject(prefs.getString("feeds","{}")!!)
+        val now=System.currentTimeMillis()
+        val ids=list.keys().asSequence().filter{id->
+            val failed=prefs.getBoolean("err$id",false)
+            syncDue(now,prefs.getLong(if(failed)"retry$id" else "ok$id",0),failed)
+        }.toList()
+        if(ids.isEmpty())return false
+        active=params
+        var remaining=ids.size
+        for(id in ids)Main.Transfers.start(applicationContext,id,list.getString(id)){
+            if(--remaining==0&&active===params){active=null;jobFinished(params,false)}
+        }
+        return true
+    }
+    override fun onStopJob(params:JobParameters):Boolean{
+        active=null
+        return true
     }
 }
 

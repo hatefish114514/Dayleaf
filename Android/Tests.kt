@@ -1,6 +1,9 @@
 import app.dayleaf.calendar.*
 import java.time.*
 fun main(){
+ check(!syncDue(300000,1,true)&&syncDue(300001,1,true))
+ check(!syncDue(3600000,1,false)&&syncDue(3600001,1,false))
+ check(syncDue(1,2,true)&&syncDue(1,0,false))
  val d=LocalDate.of(2026,6,1)
  val event=Event("A",d.midnight(),d.plusDays(1).midnight(),true,"X")
  check(event.expiry(ZoneId.of("Asia/Shanghai"))==Instant.parse("2026-06-01T16:00:00Z").toEpochMilli())
