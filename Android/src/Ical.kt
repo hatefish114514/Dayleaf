@@ -10,6 +10,11 @@ data class Event(val title:String, val start:Long, val end:Long, val all:Boolean
     fun time(ms:Long) = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm"))
 }
 
+fun Event.expiry(zone:ZoneId=ZoneId.systemDefault()) =
+    if(all) date(end-1).plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() else end
+
+fun Event.mergeKey()=copy(source="",id=0)
+
 fun validEnd(start:Long,end:Long)=if(end>start)end else Math.addExact(start,1L)
 
 fun LocalDate.midnight() = atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()

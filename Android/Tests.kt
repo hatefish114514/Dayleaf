@@ -1,6 +1,12 @@
 import app.dayleaf.calendar.*
 import java.time.*
 fun main(){
+ val d=LocalDate.of(2026,6,1)
+ val event=Event("A",d.midnight(),d.plusDays(1).midnight(),true,"X")
+ check(event.expiry(ZoneId.of("Asia/Shanghai"))==Instant.parse("2026-06-01T16:00:00Z").toEpochMilli())
+ check(event.expiry(ZoneId.of("America/New_York"))==Instant.parse("2026-06-02T04:00:00Z").toEpochMilli())
+ check(event.mergeKey()!=event.copy(place="Y").mergeKey())
+ check(event.mergeKey()==event.copy(source="system",id=7).mergeKey())
  val sample="""BEGIN:VCALENDAR
 BEGIN:VEVENT
 UID:week

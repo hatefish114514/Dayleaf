@@ -70,7 +70,7 @@ class Main:Activity() {
         option("refresh","立即同步"){
             loadSystem();render()
             val list=sources
-            if(list.length()==0)toast(if(connected)"系统日历已刷新" else "请先添加日历源")
+            if(list.length()==0)toast(if(connected)"正在刷新系统日历" else "请先添加日历源")
             for(id in list.keys())sync(id,list.getString(id))
         }
         pop.showAsDropDown(anchor,0,0,Gravity.END)
@@ -178,6 +178,8 @@ class Main:Activity() {
         private val feeds=mutableMapOf<String,List<Event>>()
         private val visible=java.util.Collections.newSetFromMap(java.util.WeakHashMap<Main,Boolean>())
         private val worker=Executors.newSingleThreadExecutor()
+        private val network=Executors.newFixedThreadPool(3)
+        private val calendarWorker=Executors.newSingleThreadExecutor()
         private val syncing=ConcurrentHashMap.newKeySet<String>()
     }
     private fun dp(n:Int)=(n*resources.displayMetrics.density).toInt()
@@ -378,22 +380,47 @@ class Main:Activity() {
             };i
         }
         setContentView(frame)
+        state?.getBundle("draft")?.let { draft->
+            val id=draft.getLong("id")
+            val original=local.find{it.id==id}
+            if(id==0L||original!=null)edit(original,draft)
+        }
         val list=sources
         for(id in list.keys()) {
-            val url=list.getString(id)
             worker.execute {
                 val cached=runCatching {Ical.parse(getFileStreamPath(id).readText(),id).first}.getOrNull()
                 runOnUiThread {
                     if(!sources.has(id))return@runOnUiThread
                     if(cached!=null && id !in feeds){feeds[id]=cached;visible.toList().forEach { it.render() }}
-                    if(System.currentTimeMillis()-prefs.getLong("ok$id",0)>3600000) sync(id,url)
+                    if(cached==null && id !in feeds && prefs.getLong("ok$id",0)>0 && !prefs.getBoolean("err$id",false))sync(id,list.getString(id))
                 }
             }
         }
     }
-    override fun onSaveInstanceState(out:Bundle){out.putBoolean("weekMode",weekMode);out.putBoolean("agendaMode",agendaMode);out.putString("day",day.toString());super.onSaveInstanceState(out)}
-    override fun onResume(){super.onResume();visible.add(this);loadSystem();render()}
-    override fun onPause(){visible.remove(this);super.onPause()}
+    private var draftState:(()->Bundle)?=null
+    private var lastDay=LocalDate.now()
+    private val lastAttempt=mutableMapOf<String,Long>()
+    private var nextExpiry=Long.MAX_VALUE
+    private val clock=Runnable{refreshTime(false)}
+    private fun refreshTime(resume:Boolean){
+        root.removeCallbacks(clock)
+        val today=LocalDate.now()
+        val changed=today!=lastDay
+        if(changed&&day==lastDay)day=today
+        lastDay=today
+        val now=System.currentTimeMillis()
+        val list=sources
+        for(id in list.keys()){
+            val last=maxOf(prefs.getLong("ok$id",0),lastAttempt[id]?:0L)
+            if(now-last>=3600000 || now<last)sync(id,list.getString(id))
+        }
+        if(resume||changed)loadSystem()
+        if(resume||changed||now>=nextExpiry)render()
+        root.postDelayed(clock,60000-now%60000)
+    }
+    override fun onSaveInstanceState(out:Bundle){draftState?.let{out.putBundle("draft",it())};out.putBoolean("weekMode",weekMode);out.putBoolean("agendaMode",agendaMode);out.putString("day",day.toString());super.onSaveInstanceState(out)}
+    override fun onResume(){super.onResume();visible.add(this);refreshTime(true)}
+    override fun onPause(){visible.remove(this);root.removeCallbacks(clock);queryVersion++;super.onPause()}
     private fun save(){
         val data=JSONArray()
         for(e in local)data.put(JSONArray(listOf(e.title,e.start,e.end,e.all,e.place,e.id)))
@@ -418,11 +445,16 @@ class Main:Activity() {
         val weekend=prefs.getBoolean("weekend",true)
         val agenda=Array(42){mutableListOf<Event>()}
         val combined=local+system+feeds.values.flatten()
-        val unique=if(prefs.getBoolean("merge",false))combined.distinctBy{Triple(it.title,it.start,it.end)} else combined
+        val unique=if(prefs.getBoolean("merge",false))combined.distinctBy{it.mergeKey()} else combined
         val hide=prefs.getBoolean("hide",false)
         val now=System.currentTimeMillis()
+        nextExpiry=Long.MAX_VALUE
         for(e in unique){
-            if(hide&&e.end<=now)continue
+            if(hide){
+                val expiry=e.expiry()
+                if(expiry<=now)continue
+                nextExpiry=minOf(nextExpiry,expiry)
+            }
             val a=(e.date().toEpochDay()-start.toEpochDay()).coerceAtLeast(0)
             val b=(e.date(e.end-1).toEpochDay()-start.toEpochDay()).coerceAtMost(41)
             for(k in a..b)agenda[k.toInt()].add(e)
@@ -578,7 +610,7 @@ class Main:Activity() {
         content.setPadding(dp(22),dp(12),dp(22),dp(12))
         return AlertDialog.Builder(this).setCustomTitle(ui(title,20,ink,true).apply{setPadding(dp(22),dp(20),dp(22),dp(4))}).setView(ScrollView(this).apply{addView(content)})
     }
-    private fun edit(e:Event?){
+    private fun edit(e:Event?,draft:Bundle?=null){
         val form=box()
         val title=field("日程标题",e?.title.orEmpty())
         val location=field("地点（可选）",e?.place.orEmpty())
@@ -587,6 +619,14 @@ class Main:Activity() {
         var until=e?.date(if(e.all)e.end-1 else e.end) ?: date
         var begin=if(e==null||e.all)LocalTime.of(9,0) else Instant.ofEpochMilli(e.start).atZone(ZoneId.systemDefault()).toLocalTime()
         var finish=if(e==null||e.all)LocalTime.of(10,0) else Instant.ofEpochMilli(e.end).atZone(ZoneId.systemDefault()).toLocalTime()
+        draft?.let{
+            title.setText(it.getString("title"));location.setText(it.getString("location"))
+            all.isChecked=it.getBoolean("all")
+            date=LocalDate.parse(it.getString("date")!!)
+            until=LocalDate.parse(it.getString("until")!!)
+            begin=LocalTime.parse(it.getString("begin")!!)
+            finish=LocalTime.parse(it.getString("finish")!!)
+        }
         form.put(title);form.put(location);form.put(all)
         val lines=box()
         form.put(lines)
@@ -614,6 +654,14 @@ class Main:Activity() {
         val builder=sheet(if(existing)"编辑本地日程" else "新建本地日程",form).setPositiveButton("保存",null).setNegativeButton("取消",null)
         if(existing)builder.setNeutralButton("删除"){_,_->AlertDialog.Builder(this).setMessage("删除这条日程？").setPositiveButton("删除"){_,_->local.remove(e);save()}.setNegativeButton("取消",null).show()}
         val dialog=builder.show()
+        draftState={Bundle().apply{
+            putLong("id",e?.id?:0L)
+            putString("title",title.text.toString());putString("location",location.text.toString())
+            putBoolean("all",all.isChecked)
+            putString("date",date.toString());putString("until",until.toString())
+            putString("begin",begin.toString());putString("finish",finish.toString())
+        }}
+        dialog.setOnDismissListener{draftState=null}
         dialog.getButton(-1).setOnClickListener{
             val name=title.text.toString().trim()
             if(name.isEmpty()){title.error="请填写标题";return@setOnClickListener}
@@ -626,17 +674,25 @@ class Main:Activity() {
             day=date;loadSystem();save();dialog.dismiss()
         }
     }
+    @Volatile private var queryVersion=0
     private fun loadSystem(){
-        system=emptyList()
-        if(!connected)return
+        val version=++queryVersion
+        if(!connected){system=emptyList();return}
         val from=day.withDayOfMonth(1).minusDays(7).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        val list=mutableListOf<Event>()
-        try{
-            CalendarContract.Instances.query(contentResolver,arrayOf("title","begin","end","allDay","eventLocation","event_id"),from,from+50*86400000L)?.use{
-                while(it.moveToNext())list.add(Event(it.getString(0)?:"未命名日程",it.getLong(1),validEnd(it.getLong(1),it.getLong(2)),it.getInt(3)==1,it.getString(4).orEmpty(),"system",it.getLong(5)))
+        calendarWorker.execute {
+            if(version!=queryVersion)return@execute
+            val list=mutableListOf<Event>()
+            val result=runCatching {
+                CalendarContract.Instances.query(contentResolver,arrayOf("title","begin","end","allDay","eventLocation","event_id"),from,from+50*86400000L)?.use{
+                    while(it.moveToNext())list.add(Event(it.getString(0)?:"未命名日程",it.getLong(1),validEnd(it.getLong(1),it.getLong(2)),it.getInt(3)==1,it.getString(4).orEmpty(),"system",it.getLong(5)))
+                }
+                list
             }
-            system=list
-        }catch(e:Exception){toast("系统日历暂时不可用")}
+            runOnUiThread{
+                if(version!=queryVersion||isDestroyed||isFinishing||!connected)return@runOnUiThread
+                result.onSuccess{system=it;render()}.onFailure{toast("系统日历暂时不可用")}
+            }
+        }
     }
     override fun onRequestPermissionsResult(code:Int, permissions:Array<out String>, results:IntArray){
         super.onRequestPermissionsResult(code,permissions,results)
@@ -690,7 +746,8 @@ class Main:Activity() {
     }
     private fun sync(id:String,url:String){
         if(!syncing.add(id))return
-        worker.execute {
+        lastAttempt[id]=System.currentTimeMillis()
+        network.execute {
             val result=runCatching{
                 val connection=URL(url).openConnection() as HttpsURLConnection
                 val text=try{
@@ -710,8 +767,10 @@ class Main:Activity() {
                 val parsed=Ical.parse(text,id)
                 if(sources.has(id)){
                     val temp=getFileStreamPath("$id.part")
-                    temp.writeText(text)
-                    check(temp.renameTo(getFileStreamPath(id)))
+                    try{
+                        temp.writeText(text)
+                        check(temp.renameTo(getFileStreamPath(id)))
+                    }finally{temp.delete()}
                 }
                 parsed
             }

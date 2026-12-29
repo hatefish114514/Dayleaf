@@ -72,10 +72,11 @@ class Leaf:Form {
  string state="";
  NotifyIcon tray=new NotifyIcon(); ContextMenuStrip menu=new ContextMenuStrip();
  Timer trayClick=new Timer{Interval=SystemInformation.DoubleClickTime};
- Timer timer=new Timer(); int scroll,maxScroll,bodyTop,contentEnd,gridTop,rows,hover=-1,frame;
+ Timer timer=new Timer(); int scroll,maxScroll,bodyTop,contentEnd,gridTop,rows,hover=-1,topHover=-1,frame;
  float scale,dpi; Point anchor,startPos;bool dragging;int startWidth,startHeight;
  List<Tuple<Rectangle,Entry>> hits=new List<Tuple<Rectangle,Entry>>();
- HashSet<string> reminded=new HashSet<string>();
+ HashSet<Tuple<string,string,DateTime,DateTime>> reminded=new HashSet<Tuple<string,string,DateTime,DateTime>>();
+ bool MarkReminder(Entry e){return reminded.Add(Tuple.Create(e.Source,e.Title,e.At,e.End));}
  Color ink,pine,gray,mint,cream,card;
  PrivateFontCollection cn=new PrivateFontCollection(),en=new PrivateFontCollection();
  static Color C(string s){return ColorTranslator.FromHtml("#"+s);}
@@ -148,7 +149,7 @@ class Leaf:Form {
  if(!busy&&DateTime.Now>=next)Sync();
  }
  void Apply(){
- bool dark=data.Theme==2||data.Theme==3||(data.Theme==1&&Convert.ToInt32(Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1))==0);
+ bool dark=data.Theme==2||data.Theme==3||(data.Theme==1&&Convert.ToInt32(Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1)??1)==0);
  ink=C(dark?"EFF5F1":"213933");gray=C(dark?"B4C2BC":"647A72");pine=data.Accent==0?C(dark?"85D9B9":"236452"):Color.FromArgb(data.Accent);
  cream=C(data.Theme==3?"000000":dark?"18231F":"F8FAF6");card=C(data.Theme==3?"101010":dark?"24332D":"FFFFFF");mint=Mix(card,pine,.15);
  int ex=GetWindowLong(Handle,-20);SetWindowLong(Handle,-20,data.Locked&&data.Through?ex|32:ex&~32);
@@ -167,10 +168,15 @@ class Leaf:Form {
  size*=data.Text/100f;using(var b=new SolidBrush(color))using(var fmt=(StringFormat)StringFormat.GenericTypographic.Clone()){
  var a=Cached(data.Chinese,cn,size);var n=Cached(data.Latin,en,size);
  fmt.FormatFlags|=StringFormatFlags.MeasureTrailingSpaces;
- var runs=Regex.Matches(s,@"[ -~]+|[^ -~]+").Cast<Match>().Select(m=>m.Value).ToArray();
  Func<string,Font> face=v=>v[0]>=32&&v[0]<127?n:a;
  Func<string,float> width=v=>g.MeasureString(v,face(v),10000,fmt).Width;
- if(center)x-=runs.Sum(width)/2;
+ Func<string,string[]> split=v=>Regex.Matches(v,@"[ -~]+|[^ -~]+").Cast<Match>().Select(m=>m.Value).ToArray();
+ var runs=split(s);float total=runs.Sum(width);
+ if(!center&&total>max&&s.Length>1){
+ float ell=width("…");var cuts=System.Globalization.StringInfo.ParseCombiningCharacters(s);int lo=0,hi=cuts.Length-1;
+ while(lo<hi){int mid=(lo+hi+1)/2;if(split(s.Substring(0,cuts[mid])).Sum(width)+ell<=max)lo=mid;else hi=mid-1;}
+ runs=split(lo>0?s.Substring(0,cuts[lo]).TrimEnd()+"…":"…");}
+ if(center)x-=total/2;
  var saved=g.Save();g.SetClip(new RectangleF(x-1,y-size,max+1,size*2),CombineMode.Intersect);
  foreach(var v in runs){var f=face(v);if(f==a){using(var glyph=new GraphicsPath()){glyph.AddString(v,f.FontFamily,0,size,new PointF(x,y-f.GetHeight(g)/2),fmt);g.FillPath(b,glyph);}}else g.DrawString(v,f,b,x,y-f.GetHeight(g)/2,fmt);x+=width(v);}
  g.Restore(saved);}}
@@ -195,9 +201,14 @@ class Leaf:Form {
  int a=(int)(Sun(d)/15),b=(int)(Sun(d.AddDays(1))/15);
  return a==b?"":"春分清明谷雨立夏小满芒种夏至小暑大暑立秋处暑白露秋分寒露霜降立冬小雪大雪冬至小寒大寒立春雨水惊蛰".Substring(2*b,2);}
  static string Off(DateTime d){
- if(d.Year!=2026)return "";int k=d.Month*100+d.Day;
+ int k=d.Month*100+d.Day;
+ if(d.Year==2026){
  if(new[]{104,214,228,509,920,1010}.Contains(k))return "班";
  return k<=103||k>=215&&k<=223||k>=404&&k<=406||k>=501&&k<=505||k>=619&&k<=621||k>=925&&k<=927||k>=1001&&k<=1007?"休":"";}
+ if(d.Year==2027){
+ if(new[]{131,214,508,926,1009}.Contains(k))return "班";
+ return k<=103||k>=205&&k<=213||k>=403&&k<=405||k>=501&&k<=505||k==609||k==915||k>=1001&&k<=1007?"休":"";}
+ return "";}
  DateTime First(){var d=data.View==1?day:new DateTime(day.Year,day.Month,1);return d.AddDays(-(((int)d.DayOfWeek+(data.Sunday?0:6))%7));}
  IEnumerable<Entry> Entries(){
  var ids=new HashSet<string>(data.Feeds.Where(f=>f.Enabled).Select(f=>f.Id));
@@ -253,12 +264,17 @@ class Leaf:Form {
  using(var leaf=new GraphicsPath())using(var b=new SolidBrush(pine))using(var vein=new Pen(cream,1.4f)){
  leaf.AddBezier(18,43,13,25,29,27,40,19);leaf.AddBezier(40,19,42,39,35,46,18,43);g.FillPath(b,leaf);g.DrawLine(vein,17,44,34,28);}
  T(data.Head==1?DateTime.Now.ToString(W>344?"HH:mm  M/d":"HH:mm"):"叶历",50,33,data.Head==1?17:20,pine,false,W-226);}
- int hy=data.Head==2?20:33;T("今天",W-154,hy,14,pine,true);T("同步",W-106,hy,14,pine,true);
+ int hy=data.Head==2?20:33;
+ if(topHover==0)Box(W-176,hy-12,44,24,10,mint);
+ if(topHover==1)Box(W-128,hy-12,44,24,10,mint);
+ if(topHover==2)Box(W-80,hy-12,30,24,10,mint);
+ if(topHover==3)Box(W-45,hy-12,32,24,10,mint);
+ T("今天",W-154,hy,14,pine,true);T("同步",W-106,hy,14,pine,true);
  Box(W-71,hy-1,12,2.2f,1.1f,ink);
  for(int k=0;k<3;k++)Box(W-38+k*7,hy-2,4,4,2,ink);
  var save=g.Save();g.SetClip(new Rectangle(2,head,W-4,viewBottom-head));g.TranslateTransform(0,-scroll);
  T(day.Month+"月",18,head+20,25,ink);if(data.ShowDate)T(day.Year.ToString(),99,head+22,16,gray);
- foreach(int x in new[]{W-83,W-34}){Box(x-16,head+5,32,32,15,mint);int k=x==W-83?-1:1;using(var p=new Pen(pine,2))g.DrawLines(p,new[]{new Point(x-k*3,head+15),new Point(x+k*3,head+21),new Point(x-k*3,head+27)});}
+ foreach(int x in new[]{W-83,W-34}){int k=x==W-83?-1:1;bool hot=topHover==(k<0?4:5);Box(x-16,head+5,32,32,15,hot?Mix(card,pine,.3):mint);using(var p=new Pen(pine,2))g.DrawLines(p,new[]{new Point(x-k*3,head+15),new Point(x+k*3,head+21),new Point(x-k*3,head+27)});}
  if(rows>0){
  Box(11,head+47,W-22,rows*rh+42,17,Bg(card));
  for(int j=0;j<rows*7;j++){
@@ -278,7 +294,7 @@ class Leaf:Form {
  if(y+height<scroll+head||y>scroll+viewBottom)continue;
  Box(11,y,W-22,height,17,Bg(card));
  T(d.ToString("M月d日")+"  周"+"日一二三四五六"[(int)d.DayOfWeek],25,y+24,16,ink,false,W-130);
- if(d==day){Box(W-101,y+9,77,30,15,mint);T("+ 新建",W-63,y+24,14,pine,true);}
+ if(d==day){Box(W-101,y+9,77,30,15,topHover==6?Mix(card,pine,.3):mint);T("+ 新建",W-63,y+24,14,pine,true);}
  if(n==0)T("这一天还没有安排",W/2,y+48+line/2,14,gray,true);
  for(int k=0;k<n;k++){
  var i=items[k];int cy=y+46+k*line+line/2;if(cy+line<scroll+head||cy-line>scroll+viewBottom)continue;
@@ -306,10 +322,17 @@ class Leaf:Form {
  int edge;
  float baseScale;
  Rectangle initialRect;
+ int TopBtn(int x,int y){int hy=data.Head==2?20:33;
+ if(y<head&&y>=hy-12&&y<hy+12){
+ if(x>=W-176&&x<W-132)return 0;
+ if(x>=W-128&&x<W-84)return 1;
+ if(x>=W-80&&x<W-50)return 2;
+ if(x>=W-45&&x<W-13)return 3;
+ }if(y>=head&&y<viewBottom){int sy=y+scroll;if(sy>=head+5&&sy<head+37){if(x>=W-99&&x<W-67)return 4;if(x>=W-50&&x<W-18)return 5;}if(!data.Compact&&sy>=bodyTop+9&&sy<bodyTop+39&&x>=W-101&&x<W-24)return 6;}return -1;}
  int Edge(int x,int y){
  if(data.Locked)return 0;
- bool cx=x<31||x>W-31,cy=y<31||y>H-31;
- int pad=cx&&cy?31:10;
+ bool bx=(x<31||x>W-31)&&y>H-31,tx=(x<12||x>W-12)&&y<12;
+ int pad=bx?31:tx?12:10;
  return (x<pad?1:x>W-pad?2:0)|(y<pad?4:y>H-pad?8:0);}
  System.Windows.Forms.Cursor EdgeCursor(int e){
  switch(e){case 1:case 2:return Cursors.SizeWE;case 4:case 8:return Cursors.SizeNS;case 5:case 10:return Cursors.SizeNWSE;case 6:case 9:return Cursors.SizeNESW;default:return Cursors.Default;}}
@@ -319,22 +342,25 @@ class Leaf:Form {
  if(e.Button!=MouseButtons.Left)return;
  int x=(int)(e.X/scale),y=(int)(e.Y/scale);
  edge=Edge(x,y);if(edge!=0){initialRect=Actual();baseScale=scale;sizing=true;anchor=Cursor.Position;startWidth=W;startHeight=H;Capture=true;return;}
+ int button=TopBtn(x,y);
  if(y<head){
- if(y<12||x<W-178){if(!data.Locked){dragging=true;startPos=Location;anchor=Cursor.Position;Capture=true;}}
- else if(x<W-130)SelectDay(today);else if(x<W-82){if(data.Feeds.Count==0)Settings(4);else Sync();}else if(x<W-46)SetHidden(true);else menu.Show(Cursor.Position);return;}
+ if(button<0){if(!data.Locked){dragging=true;startPos=Location;anchor=Cursor.Position;Capture=true;}}
+ else if(button==0)SelectDay(today);else if(button==1){if(data.Feeds.Count==0)Settings(4);else Sync();}else if(button==2)SetHidden(true);else menu.Show(Cursor.Position);return;}
  if(y>=viewBottom)return;y+=scroll;
- if(y<head+46&&x>W-106){int dir=x<W-58?-1:1;SelectDay(data.View==1?day.AddDays(7*dir):day.AddMonths(dir));return;}
+ if(button==4||button==5){int dir=button==4?-1:1;SelectDay(data.View==1?day.AddDays(7*dir):day.AddMonths(dir));return;}
  int j=Cell(x,y);if(j>=0){SelectDay(First().AddDays(j));if(e.Clicks==2)Edit(null);return;}
- if(!data.Compact&&y>=bodyTop&&y<bodyTop+44&&x>=W-110){Edit(null);return;}
+ if(button==6){Edit(null);return;}
  var hit=hits.FirstOrDefault(t=>t.Item1.Contains(x,y));if(hit!=null){if(hit.Item2==null){expanded=true;Draw();}else Edit(hit.Item2);}
  }
  protected override void OnMouseMove(MouseEventArgs e){
  if(dragging||sizing){MoveDesk(Cursor.Position);return;}
  int x=(int)(e.X/scale),y=(int)(e.Y/scale);
- Cursor=EdgeCursor(Edge(x,y));
- int j=y<head?-1:Cell(x,y+scroll);if(data.Motion&&j!=hover){hover=j;Draw();}
+ int ed=Edge(x,y),tb=ed==0?TopBtn(x,y):-1;
+ Cursor=ed!=0?EdgeCursor(ed):tb>=0?Cursors.Hand:Cursors.Default;
+ int j=y<head?-1:Cell(x,y+scroll);
+ if((data.Motion&&j!=hover)||tb!=topHover){if(data.Motion)hover=j;topHover=tb;Draw();}
  }
- protected override void OnMouseLeave(EventArgs e){if(hover!=-1){hover=-1;Draw();}}
+ protected override void OnMouseLeave(EventArgs e){if(hover!=-1||topHover!=-1){hover=-1;topHover=-1;Draw();}}
  void MoveDesk(Point p){
  if(sizing){
  var area=Screen.FromRectangle(initialRect).WorkingArea;
@@ -360,7 +386,7 @@ class Leaf:Form {
   Form Panel(string title,int height){return new Form{Text=title,StartPosition=FormStartPosition.CenterScreen,ClientSize=new Size(390,height),Font=new Font("Microsoft YaHei UI",10),BackColor=Color.WhiteSmoke,FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false};}
  Button Btn(Form f,string t,int x,DialogResult result){
  var b=new Button{Text=t,Left=x,Top=f.ClientSize.Height-52,Width=94,Height=35,DialogResult=result,BackColor=Color.Honeydew,FlatStyle=FlatStyle.Flat};b.FlatAppearance.BorderSize=0;f.Controls.Add(b);if(result==DialogResult.OK)f.AcceptButton=b;return b;}
- DialogResult Ask(Form f){bool prev=dialog;dialog=true;try{f.Shown+=(s,e)=>f.Activate();return f.ShowDialog();}finally{dialog=prev;}}
+ DialogResult Ask(Form f){bool prev=dialog,top=!testing&&!prev&&(GetWindowLong(Handle,-20)&8)!=0;dialog=true;if(top)SetWindowPos(Handle,(IntPtr)(-2),0,0,0,0,19);try{f.Shown+=(s,e)=>f.Activate();return f.ShowDialog();}finally{dialog=prev;if(top)Layer();}}
  static decimal Minutes(Entry item){
     return item==null?60:Math.Max(1m,Math.Min(10080m,(decimal)(item.End-item.At).TotalMinutes));
  }
@@ -494,7 +520,8 @@ class Leaf:Form {
  cardBox.Controls.AddRange(new Control[]{lTitle,titleWrap,all,lStart,dateBtn,hourStep,colon,minStep,lDur,durStep});
  if(item!=null)w.Controls.Add(new Pill{Text="删除",DialogResult=DialogResult.No,Left=18,Top=346,Width=86,Height=38,BackColor=C("FBE9E7"),ForeColor=C("B54742")});
  var cancel=new Pill{Text="取消",DialogResult=DialogResult.Cancel,Left=240,Top=346,Width=90,Height=38,BackColor=C("E6EFE9"),ForeColor=C("285744")};
- var ok=new Pill{Text="保存日程",DialogResult=DialogResult.OK,Left=340,Top=346,Width=102,Height=38,BackColor=C("23694F"),ForeColor=Color.White};
+ var ok=new Pill{Text="保存日程",Left=340,Top=346,Width=102,Height=38,BackColor=C("23694F"),ForeColor=Color.White};
+ ok.Click+=(s,e)=>{if(title.Text.Trim()==""){MessageBox.Show(w,"请先填写日程标题。","叶历");title.Focus();return;}w.DialogResult=DialogResult.OK;};
  w.Controls.AddRange(new Control[]{headTitle,dateHint,cardBox,cancel,ok});w.CancelButton=cancel;w.AcceptButton=ok;
  float factor=Math.Min(dpi,Math.Min((Screen.FromControl(this).WorkingArea.Height-80)/400f,(Screen.FromControl(this).WorkingArea.Width-40)/460f));
  Action<DateTime> setDate=d=>{pickedDate=d.Date;dateBtn.Text=d.ToString("yyyy-MM-dd");dateHint.Text=d.ToString("yyyy年M月d日")+" · 周"+"日一二三四五六"[(int)d.DayOfWeek];};
@@ -1160,8 +1187,9 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  void Remind(){
  if(data.Alert<=0||testing)return;
  var now=DateTime.Now;
+ reminded.RemoveWhere(key=>key.Item3<=now);
  foreach(var i in Entries().Where(x=>!x.All&&x.At>now&&x.At<=now.AddMinutes(data.Alert))){
- if(reminded.Add(i.Title+i.At.Ticks))tray.ShowBalloonTip(5000,"叶历 · "+i.At.ToString("HH:mm"),data.Privacy?"即将有日程开始":i.Title,ToolTipIcon.Info);}
+ if(MarkReminder(i))tray.ShowBalloonTip(5000,"叶历 · "+i.At.ToString("HH:mm"),data.Privacy?"即将有日程开始":i.Title,ToolTipIcon.Info);}
  }
 
  const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1221,7 +1249,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  menu.Items.Insert(7,new ToolStripSeparator());menu.Items.Insert(5,new ToolStripSeparator());menu.Items.Insert(3,new ToolStripSeparator());
  foreach(ToolStripItem item in menu.Items){
  item.AutoSize=false;item.Margin=Padding.Empty;item.Padding=Padding.Empty;item.Size=new Size((int)(180*dpi),(int)((item is ToolStripSeparator?7:32)*dpi));}
- menu.SizeChanged+=(s,e)=>{if(menu.Width<30||menu.Height<30)return;using(var p=Round(0,0,menu.Width,menu.Height,12*dpi))menu.Region=new Region(p);};
+ menu.SizeChanged+=(s,e)=>{if(menu.Width<30||menu.Height<30)return;var old=menu.Region;using(var p=Round(0,0,menu.Width,menu.Height,12*dpi))menu.Region=new Region(p);if(old!=null)old.Dispose();};
  menu.Size=new Size((int)(180*dpi),menu.Items.Cast<ToolStripItem>().Sum(i=>i.Height)+menu.Padding.Vertical+3);menu.MinimumSize=menu.Size;
  }
  class Pill:Button{
@@ -1287,9 +1315,9 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  public CheckBox Check(string s,bool v,Action<bool> change){var c=Put(new Toggle{Text=s,Checked=v},18,452);c.CheckedChanged+=(a,e)=>{change(c.Checked);preview();};Step(41);return c;}
  public ComboBox Pick(string s,string[] labels,int index,Action<int> change){Label(s);var c=Put(new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList},204,265);c.DrawMode=DrawMode.OwnerDrawFixed;c.DrawItem+=(a,e)=>{e.DrawBackground();int k=e.Index<0?c.SelectedIndex:e.Index;if(k>=0)Txt(e.Graphics,labels[k],c.Font,e.ForeColor,Rectangle.Inflate(e.Bounds,-4,0));};c.FontChanged+=(a,e)=>c.ItemHeight=c.Font.Height+5;c.Items.AddRange(labels);c.SelectedIndex=Math.Max(0,index);c.SelectedIndexChanged+=(a,e)=>{change(c.SelectedIndex);preview();};Step();return c;}
  public void Num(string s,int min,int max,int value,Action<int> change){
- Label(s);var t=Put(new Track{Minimum=min,Maximum=max,Value=Clamp(value,min,max),AccessibleName=s},187,192);
- var n=Put(new NumericUpDown{Minimum=min,Maximum=max,Value=t.Value,BorderStyle=BorderStyle.None,BackColor=C("EDF4F0"),ForeColor=C("205B43"),TextAlign=HorizontalAlignment.Center,AccessibleName=s},389,80);n.Top+=6;
- t.ValueChanged+=(a,e)=>n.Value=t.Value;n.ValueChanged+=(a,e)=>{t.Value=(int)n.Value;change(t.Value);preview();};Step(50);}
+ Label(s);var t=Put(new Track{Minimum=min,Maximum=max,Value=Clamp(value,min,max),AccessibleName=s},187,190);
+ var n=Put(new Stepper{Min=min,Max=max,Value=t.Value,Step=1,AccessibleName=s},385,88,30);
+ t.ValueChanged+=(a,e)=>n.Value=t.Value;n.ValueChanged+=(a,e)=>{t.Value=n.Value;change(t.Value);preview();};Step(50);}
  }
  static readonly object fontGate=new object();
  static List<string> sysFonts;
@@ -1310,9 +1338,10 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  w.Controls.Add(title);w.Controls.Add(new SmoothLabel{Text="●  实时预览",Left=584,Top=33,Width=134,Height=25,TextAlign=ContentAlignment.MiddleRight,ForeColor=C("23765B")});
  var tabs=new Deck{Left=219,Top=82,Width=507,Height=467,title=title,BackColor=Color.White};
  tabs.SuspendLayout();
- w.Controls.Add(tabs);if(!testing&&(GetWindowLong(Handle,-20)&8)!=0)SetWindowPos(Handle,(IntPtr)(-2),0,0,0,0,19);
- Action update=()=>{if(!restoring){scroll=0;Apply();}};
- Action redraw=()=>{if(!restoring){scroll=0;Draw();}};
+ w.Controls.Add(tabs);
+ Timer throttle=null;w.FormClosed+=(s,e)=>{if(throttle!=null){throttle.Stop();throttle.Dispose();}};
+ Action update=()=>{if(!restoring){if(throttle!=null)throttle.Stop();scroll=0;Apply();}};
+ Action redraw=()=>{if(restoring)return;if(testing){scroll=0;Draw();return;}if(throttle==null){throttle=new Timer{Interval=24};throttle.Tick+=(s,e)=>{throttle.Stop();scroll=0;Draw();};}if(!throttle.Enabled)throttle.Start();};
  var a=new Page(tabs,"外观",redraw);
  a.Label("主题",120);var themes=new List<Pill>();for(int k=0;k<4;k++){int ix=k;var tile=new Pill{Text=new[]{"浅色","跟随系统","深色","纯黑"}[k],BackColor=k==data.Theme?C("246F53"):C("F1F5F2"),ForeColor=k==data.Theme?Color.White:C("466254")};
  themes.Add(tile);a.Put(tile,160+ix*79,73,34);tile.Click+=(s,e)=>{data.Theme=ix;foreach(var t in themes){t.BackColor=t==tile?C("246F53"):C("F1F5F2");t.ForeColor=t==tile?Color.White:C("466254");}update();};}a.Step(52);
@@ -1341,7 +1370,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  b.Check("周日作为每周第一天",data.Sunday,v=>data.Sunday=v);
  b.Check("高亮周末",data.Weekend,v=>data.Weekend=v);
  b.Check("显示农历和节气",data.Lunar,v=>data.Lunar=v);
- b.Check("显示中国大陆放假和调休标记（2026 年）",data.Holidays,v=>data.Holidays=v);
+ b.Check("显示中国大陆放假和调休标记（2026–2027 年）",data.Holidays,v=>data.Holidays=v);
  var c=new Page(tabs,"日程",redraw);
  c.Num("从所选日期起显示天数",1,31,data.Days,v=>data.Days=v);
  c.Num("每日上限（0 为全部）",0,30,data.Cap,v=>{data.Cap=v;expanded=false;});
@@ -1475,6 +1504,10 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  using(var l=new Leaf(true)){
  System.Threading.SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
  var midnight=new DateTime(2027,1,1);
+ var reminder=new Entry{Source="A",Title="Test",At=midnight.AddMinutes(10),End=midnight.AddHours(1)};
+ if(!l.MarkReminder(reminder)||l.MarkReminder(reminder))throw new Exception("duplicate reminder");
+ reminder.Source="B";if(!l.MarkReminder(reminder))throw new Exception("source reminder");
+ if(l.TopBtn(l.W-154,33)!=0||l.TopBtn(l.W-130,33)!=-1)throw new Exception("button bounds");
  if(ShiftTime(midnight.AddMinutes(-5),5)!=midnight||ShiftTime(midnight,-5)!=midnight.AddMinutes(-5)||ShiftTime(midnight.AddHours(10),-5).Hour!=9)throw new Exception("time carry");
  if(ShiftTime(DateTime.MinValue,-5)!=DateTime.MinValue||ShiftTime(DateTime.MaxValue,5)!=DateTime.MaxValue)throw new Exception("time boundary");
  l.dialog=true;l.Edit(null);l.Sync();if(l.busy||l.data.Items.Count!=0)throw new Exception("dialog");l.dialog=false;
@@ -1484,7 +1517,7 @@ US/Pacific|Pacific Standard Time".Replace("\r","").Split('\n')
  int skipped;var items=LoadFeed(f.Url,out skipped);if(items.Count!=3)throw new Exception("ics");
  foreach(var i in items)i.Source=f.Id;l.data.Items.AddRange(items);l.data.Items.Add(items.First());
  l.data.Items.Add(new Entry{At=date.AddHours(14),End=date.AddHours(15),Title="摄影社活动 · Photo Walk"});
- if(l.Entries().Count()!=4||Off(new DateTime(2026,2,14))!="班"||Lunar(new DateTime(2026,2,17))!="正月")throw new Exception("dates");
+ if(l.Entries().Count()!=4||Off(new DateTime(2026,2,14))!="班"||Off(new DateTime(2027,2,5))!="休"||Off(new DateTime(2027,1,31))!="班"||Lunar(new DateTime(2026,2,17))!="正月")throw new Exception("dates");
  l.Show();Application.DoEvents();
  File.WriteAllText(f.Url,File.ReadAllText(f.Url).Replace("Design Review","Updated"));
  l.Sync();l.dialog=true;
